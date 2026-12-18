@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "musichub"
-version = "1.0.11"
+version = "1.0.12"
 dependencies = [
  "aes",
  "base64 0.22.1",

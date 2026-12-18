@@ -33,6 +33,7 @@ const state = {
     lyricLines: [], wordTimed: false, activeLyric: -1, actualQuality: '',
     lyricReqId: 0, coverReqId: 0, playReqId: 0, queueOpen: false,
   },
+  coverFlow: { open: false, index: 0, queue: [], size: 0 },
   coverDataCache: new Map(),
   coverColorCache: new Map(),
   loginTab: 'netease',
@@ -144,7 +145,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.11');
+  const display = formatAppVersion(v || '1.0.12');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -219,6 +220,7 @@ function applyLanguage(lang, opts = {}) {
   syncPlayerStaticTexts();
   setActualQuality(state.player.actualQuality);
   if (state.player.current) syncPlayView(true);
+  if (state.coverFlow && state.coverFlow.open) updateCoverFlowMeta();
   // Re-render the current view's dynamic content
   if (state.view === 'home') loadHomeContent(false);
   else if (state.view === 'search') refreshSearchTexts();
@@ -1519,6 +1521,22 @@ function cacheSet(map, key, value, max) {
   if (map.size > max) map.delete(map.keys().next().value);
 }
 let playCoverRetryTimer = null;
+let playCoverNatural = { w: 0, h: 0 };
+function fitPlayCoverFrame(w, h) {
+  const frame = $('playCoverFrame'), wrap = $('playCoverWrap');
+  if (!frame || !wrap) return;
+  const W = wrap.clientWidth;
+  if (!w || !h || !W) {
+    frame.style.width = '100%';
+    frame.style.height = '100%';
+    return;
+  }
+  const ar = w / h;
+  let fw, fh;
+  if (ar >= 1) { fw = W; fh = W / ar; } else { fh = W; fw = W * ar; }
+  frame.style.width = `${fw.toFixed(1)}px`;
+  frame.style.height = `${fh.toFixed(1)}px`;
+}
 async function applyCoverTheme(s) {
   const reqId = ++state.player.coverReqId;
   const pic = s ? (s.pic || '') : '';
@@ -1527,6 +1545,8 @@ async function applyCoverTheme(s) {
   const showCover = () => { coverImg.style.display = 'block'; fallback.style.display = 'none'; };
   if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
   coverImg.onload = null; coverImg.onerror = null;
+  playCoverNatural = { w: 0, h: 0 };
+  fitPlayCoverFrame(0, 0);
   if (!pic) {
     showFallback();
     coverImg.removeAttribute('src');
@@ -1572,6 +1592,8 @@ async function applyCoverTheme(s) {
       if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
       coverImg.onload = null; coverImg.onerror = null;
       showCover();
+      playCoverNatural = { w: coverImg.naturalWidth || 0, h: coverImg.naturalHeight || 0 };
+      fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
       let theme = state.coverColorCache.get(pic);
       if (!theme && dataUrl) {
         theme = await extractThemeFromDataUrl(dataUrl);
@@ -1588,6 +1610,8 @@ async function applyCoverTheme(s) {
       if (dataUrl) { try { state.coverDataCache.delete(pic); } catch (_) {} }
       showFallback();
       coverImg.removeAttribute('src');
+      playCoverNatural = { w: 0, h: 0 };
+      fitPlayCoverFrame(0, 0);
       if (isCurrent() && !done) scheduleRetry();
     };
     coverImg.onload = onOk;
@@ -1596,6 +1620,259 @@ async function applyCoverTheme(s) {
     if (coverImg.complete && coverImg.naturalWidth > 0) onOk();
   };
   tryLoad();
+}
+
+// ---------- Cover Flow ----------
+function applyCoverFlowGlow(color) {
+  const rgb = color || DEFAULT_THEME;
+  const flow = $('coverFlow'), glow = $('coverFlowGlow');
+  if (flow) flow.style.setProperty('--cf-rgb', rgb);
+  if (glow) glow.style.setProperty('--cf-rgb', rgb);
+}
+
+function updateCoverFlowMeta() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  const n = cf.queue.length;
+  const count = $('coverFlowCount');
+  if (count) count.textContent = n ? `${cf.index + 1} / ${n}` : '0 / 0';
+  const prev = $('coverFlowPrev'), next = $('coverFlowNext');
+  if (prev) prev.disabled = cf.index <= 0;
+  if (next) next.disabled = cf.index >= n - 1;
+  const s = cf.queue[cf.index] || state.player.current;
+  if (!s) return;
+  const title = $('coverFlowTitle');
+  if (title) title.textContent = s.name || tr('未知歌曲');
+  const sub = $('coverFlowSub');
+  if (sub) sub.textContent = [s.artist, s.album].filter(Boolean).join(' · ') || tr('未知艺术家');
+  const playing = cf.index === state.player.index;
+  const badge = $('coverFlowState');
+  if (badge) {
+    badge.textContent = playing ? tr('正在播放') : tr('单击封面播放');
+    badge.classList.toggle('is-playing', playing);
+  }
+}
+
+function refreshCoverFlowPlaying() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  const track = $('coverFlowTrack');
+  if (track) {
+    for (let i = 0; i < track.children.length; i++) {
+      track.children[i].classList.toggle('playing', i === state.player.index);
+    }
+  }
+  updateCoverFlowMeta();
+}
+
+// Fit a cover inside the square Cover Flow slot while keeping its natural
+// aspect ratio, so non-square / irregular covers show in full without cropping.
+function fitCoverFlowFrame(item, w, h) {
+  const cf = state.coverFlow;
+  const size = (cf && cf.size) || 300;
+  if (!item) return;
+  if (!w || !h) {
+    item.style.setProperty('--cf-w', size + 'px');
+    item.style.setProperty('--cf-h', size + 'px');
+    return;
+  }
+  const ar = w / h;
+  let fw, fh;
+  if (ar >= 1) { fw = size; fh = size / ar; } else { fh = size; fw = size * ar; }
+  item.style.setProperty('--cf-w', fw.toFixed(1) + 'px');
+  item.style.setProperty('--cf-h', fh.toFixed(1) + 'px');
+}
+
+async function loadCoverFlowArt(item, idx) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open || !item) return;
+  const s = cf.queue[idx];
+  if (!s) return;
+  const pic = s.pic || '';
+  const token = pic || '__none__';
+  if (item.dataset.cfLoadedPic === token) return;
+  item.dataset.cfLoadedPic = token;
+  delete item.dataset.cfNatW;
+  delete item.dataset.cfNatH;
+  fitCoverFlowFrame(item, 0, 0);
+  item.classList.remove('cf-img-ready');
+  const img = item.querySelector('.cf-img');
+  const cachedColor = pic ? state.coverColorCache.get(pic) : '';
+  const applyTheme = (theme) => {
+    if (!theme || item.dataset.cfLoadedPic !== token) return;
+    item.style.setProperty('--cf-rgb', theme);
+    if (state.coverFlow && state.coverFlow.open && state.coverFlow.index === idx) applyCoverFlowGlow(theme);
+  };
+  item.style.setProperty('--cf-rgb', cachedColor || DEFAULT_THEME);
+  if (cf.index === idx) applyCoverFlowGlow(cachedColor || DEFAULT_THEME);
+  if (!pic || !img) return;
+  if (cachedColor) applyTheme(cachedColor);
+  let dataUrl = state.coverDataCache.get(pic) || '';
+  if (!dataUrl) dataUrl = await fetchCoverData(pic);
+  if (!state.coverFlow.open || !item.isConnected) return;
+  if (item.dataset.cfLoadedPic !== token) return;
+  const onArtLoaded = () => {
+    if (item.dataset.cfLoadedPic !== token) return;
+    item.classList.add('cf-img-ready');
+    if (img.naturalWidth && img.naturalHeight) {
+      item.dataset.cfNatW = String(img.naturalWidth);
+      item.dataset.cfNatH = String(img.naturalHeight);
+      fitCoverFlowFrame(item, img.naturalWidth, img.naturalHeight);
+    }
+  };
+  img.onload = onArtLoaded;
+  img.onerror = () => {
+    if (item.dataset.cfLoadedPic === token) item.classList.remove('cf-img-ready');
+  };
+  // Use the Rust cover proxy when available (reliable + color extraction);
+  // fall back to the direct URL for pure display when the proxy fails.
+  img.src = dataUrl || pic;
+  if (img.complete && img.naturalWidth > 0) onArtLoaded();
+  const colorSource = dataUrl || (/^(data:|blob:)/i.test(pic) ? pic : '');
+  if (colorSource && !cachedColor) {
+    extractThemeFromDataUrl(colorSource).then((theme) => {
+      cacheSet(state.coverColorCache, pic, theme, 300);
+      applyTheme(theme);
+    }).catch(() => {});
+  }
+}
+
+function renderCoverFlowTrack() {
+  const cf = state.coverFlow;
+  const track = $('coverFlowTrack');
+  if (!track) return;
+  track.innerHTML = cf.queue.map((s, i) => {
+    const playing = i === state.player.index;
+    const name = s.name || tr('未知歌曲');
+    const label = `${name}${s.artist ? ' - ' + s.artist : ''}`;
+    return `<button class="cf-item${playing ? ' playing' : ''}" type="button" data-cf-index="${i}" onclick="onCoverFlowItemClick(${i})" title="${esc(label)}" aria-label="${esc(label)}">
+      <span class="cf-frame">
+        <span class="cf-halo" aria-hidden="true"></span>
+        <span class="cf-art">
+          <img class="cf-img" alt="" decoding="async" referrerpolicy="no-referrer">
+          <span class="cf-fallback" aria-hidden="true"><morph-icon data-icon="music-2" data-size="46" data-stroke="1.4"></morph-icon></span>
+          <span class="cf-now" data-i18n="正在播放">${esc(tr('正在播放'))}</span>
+        </span>
+      </span>
+    </button>`;
+  }).join('');
+  initMorphIcons(track);
+}
+
+function layoutCoverFlow() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  const stage = $('coverFlowStage'), track = $('coverFlowTrack');
+  if (!stage || !track) return;
+  const w = stage.clientWidth || window.innerWidth;
+  const h = stage.clientHeight || window.innerHeight * 0.55;
+  const size = Math.round(Math.max(148, Math.min(330, h * 0.58, w * 0.34)));
+  cf.size = size;
+  track.style.setProperty('--cf-size', size + 'px');
+  const items = track.children;
+  const step = size * 0.68;
+  const spread = size * 0.30;
+  for (let i = 0; i < items.length; i++) {
+    const el = items[i];
+    const offset = i - cf.index;
+    const a = Math.abs(offset);
+    if (a > 4) {
+      el.classList.add('cf-hidden');
+      el.classList.remove('selected', 'side');
+      el.tabIndex = -1;
+      el.setAttribute('aria-hidden', 'true');
+      continue;
+    }
+    el.classList.remove('cf-hidden');
+    el.removeAttribute('aria-hidden');
+    if (el.dataset.cfNatW && el.dataset.cfNatH) fitCoverFlowFrame(el, Number(el.dataset.cfNatW), Number(el.dataset.cfNatH));
+    else fitCoverFlowFrame(el, 0, 0);
+    const x = offset === 0 ? 0 : Math.sign(offset) * (step + (a - 1) * spread);
+    const z = offset === 0 ? 0 : -a * size * 0.24;
+    const ry = offset === 0 ? 0 : (offset > 0 ? -56 : 56);
+    const scale = offset === 0 ? 1 : Math.max(0.58, 0.86 - (a - 1) * 0.075);
+    const opacity = offset === 0 ? 1 : Math.max(0.24, 0.76 - (a - 1) * 0.17);
+    el.style.setProperty('--cf-x', x.toFixed(1) + 'px');
+    el.style.setProperty('--cf-z', z.toFixed(1) + 'px');
+    el.style.setProperty('--cf-ry', ry + 'deg');
+    el.style.setProperty('--cf-s', scale.toFixed(3));
+    el.style.setProperty('--cf-o', opacity.toFixed(3));
+    el.style.zIndex = String(100 - a);
+    el.classList.toggle('selected', offset === 0);
+    el.classList.toggle('side', offset !== 0);
+    el.classList.toggle('playing', i === state.player.index);
+    el.tabIndex = offset === 0 ? 0 : -1;
+    el.setAttribute('aria-current', offset === 0 ? 'true' : 'false');
+    if (a <= 3) loadCoverFlowArt(el, i);
+  }
+  const sel = items[cf.index];
+  applyCoverFlowGlow(sel ? (sel.style.getPropertyValue('--cf-rgb') || DEFAULT_THEME) : DEFAULT_THEME);
+  updateCoverFlowMeta();
+}
+
+function openCoverFlow() {
+  if (!state.player.current) {
+    toast(tr('还没有播放歌曲，请先点击歌曲播放'), 'err');
+    return;
+  }
+  const queue = (state.player.queue || []).filter(Boolean);
+  if (!queue.length) return;
+  const cf = state.coverFlow;
+  cf.queue = queue.slice();
+  const cur = currentQueueIndex();
+  cf.index = cur >= 0 && cur < cf.queue.length ? cur : 0;
+  cf.open = true;
+  cf.size = 0;
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) {
+    try { ae.blur(); } catch (_) {}
+  }
+  $('playQueuePanel').classList.add('hidden');
+  state.player.queueOpen = false;
+  const pv = $('playView');
+  if (pv) pv.classList.add('cover-flow-open');
+  const flow = $('coverFlow');
+  if (flow) flow.classList.remove('hidden');
+  applyCoverFlowGlow(DEFAULT_THEME);
+  renderCoverFlowTrack();
+  layoutCoverFlow();
+  requestAnimationFrame(() => { if (state.coverFlow.open) layoutCoverFlow(); });
+}
+
+function closeCoverFlow() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  cf.open = false;
+  const flow = $('coverFlow');
+  if (flow) flow.classList.add('hidden');
+  const pv = $('playView');
+  if (pv) pv.classList.remove('cover-flow-open');
+  const track = $('coverFlowTrack');
+  if (track) track.innerHTML = '';
+}
+
+function setCoverFlowIndex(idx) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open || !cf.queue.length) return;
+  const next = Math.max(0, Math.min(cf.queue.length - 1, idx));
+  if (next === cf.index) return;
+  cf.index = next;
+  layoutCoverFlow();
+}
+
+function stepCoverFlow(delta) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  setCoverFlowIndex(cf.index + delta);
+}
+
+async function onCoverFlowItemClick(idx) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  if (idx !== cf.index) { setCoverFlowIndex(idx); return; }
+  if (idx === state.player.index) { closeCoverFlow(); return; }
+  closeCoverFlow();
+  await playQueueIndex(idx);
 }
 
 // ---------- Full player view ----------
@@ -1607,6 +1884,7 @@ function openPlayerView() {
   $('playView').classList.remove('hidden');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
+  fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
   syncPlayView(true);
   updateProgressUI(audioEl());
   state.player.activeLyric = -1;
@@ -1614,6 +1892,7 @@ function openPlayerView() {
   startPlayerLoop();
 }
 function closePlayerView() {
+  closeCoverFlow();
   $('playView').classList.add('hidden');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
@@ -1678,6 +1957,7 @@ function syncPlayView(forceMeta = false) {
   $('playQueueCount').textContent = qlen;
   const qsub = $('playQueueSub'); if (qsub) qsub.textContent = tr('{n} 首', { n: qlen });
   renderPlayQueueIfOpen();
+  if (state.coverFlow && state.coverFlow.open) refreshCoverFlowPlaying();
 }
 function updateProgressUI(a) {
   const d = isFinite(a.duration) ? a.duration : 0;
@@ -1789,8 +2069,9 @@ function seekAudioBy(delta) {
   updateProgressUI(a);
   pushSmtc(true);
 }
-// Player-view keyboard shortcuts: L / Z toggle favorite, ArrowLeft / ArrowRight
-// seek ±5s, Space toggles play/pause.
+// Player-view keyboard shortcuts: L / Z toggle favorite, Space toggles
+// play/pause of the current song.  ArrowLeft / ArrowRight seek ±5s in the
+// normal player, and slide covers while Cover Flow is open.
 function handlePlayerShortcut(e) {
   if (e.ctrlKey || e.metaKey || e.altKey) return false;
   const target = e.target;
@@ -1806,12 +2087,13 @@ function handlePlayerShortcut(e) {
   const isSpace = code === 'Space' || key === ' ' || key === 'spacebar';
   if (!isLike && !isLeft && !isRight && !isSpace) return false;
   e.preventDefault();
+  const cfOpen = !!(state.coverFlow && state.coverFlow.open);
   if (isLike) {
     if (!e.repeat) toggleFavorite();
   } else if (isLeft) {
-    seekAudioBy(-5);
+    if (cfOpen) stepCoverFlow(-1); else seekAudioBy(-5);
   } else if (isRight) {
-    seekAudioBy(5);
+    if (cfOpen) stepCoverFlow(1); else seekAudioBy(5);
   } else if (isSpace) {
     if (!e.repeat) togglePlay();
   }
@@ -2051,7 +2333,11 @@ window.addEventListener('DOMContentLoaded', async () => {
   const syncPlayerH = () => document.documentElement.style.setProperty('--player-h', (pb.offsetHeight || 84) + 'px');
   syncPlayerH();
   if (window.ResizeObserver) new ResizeObserver(syncPlayerH).observe(pb);
-  window.addEventListener('resize', syncPlayerH);
+  window.addEventListener('resize', () => {
+    syncPlayerH();
+    fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
+    if (state.coverFlow && state.coverFlow.open) layoutCoverFlow();
+  });
 
   const a = audioEl();
   a.addEventListener('timeupdate', () => {
@@ -2090,6 +2376,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     if (e.key === 'Escape' && !$('closeWarnModal').classList.contains('hidden')) { cancelCloseWarning(); return; }
+    if (e.key === 'Escape' && state.coverFlow && state.coverFlow.open) { closeCoverFlow(); return; }
     if (e.key === 'Escape' && !$('playView').classList.contains('hidden')) { closePlayerView(); return; }
     handlePlayerShortcut(e);
   });

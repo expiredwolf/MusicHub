@@ -35,7 +35,7 @@
         <div class="mini-name" id="sidebarName">未登录</div>
         <button class="btn btn-primary btn-sm" id="sidebarLoginBtn">扫码登录</button>
       </div>
-      <div class="version" id="appVersion">v1.0.11 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.12 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -235,7 +235,7 @@
       <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
       <div class="login-status" id="settingsStatus"></div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.11</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.12</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -352,9 +352,12 @@
   </div>
   <div class="play-body">
     <section class="play-main">
-      <div class="play-cover-wrap" id="playCoverWrap">
-        <img id="playCover" class="play-cover" alt="">
-        <div class="play-cover-fallback" id="playCoverFallback"><morph-icon data-icon="music-2" data-size="58" data-stroke="1.4"></morph-icon></div>
+      <div class="play-cover-wrap clickable" id="playCoverWrap" onclick="openCoverFlow()" role="button" tabindex="0" title="Cover Flow" aria-label="Cover Flow" data-i18n-aria-label="Cover Flow">
+        <div class="play-cover-frame" id="playCoverFrame">
+          <img id="playCover" class="play-cover" alt="">
+          <div class="play-cover-fallback" id="playCoverFallback"><morph-icon data-icon="music-2" data-size="58" data-stroke="1.4"></morph-icon></div>
+          <span class="play-cover-hint" data-i18n="Cover Flow">Cover Flow</span>
+        </div>
       </div>
       <div class="play-meta">
         <div class="play-source" id="playSource" data-platform="">MusicHub</div>
@@ -397,6 +400,27 @@
     </div>
     <div class="play-queue-list" id="playQueueList"></div>
   </aside>
+  <div class="cover-flow hidden" id="coverFlow" aria-label="Cover Flow">
+    <div class="cover-flow-top">
+      <button class="play-icon-btn" onclick="closeCoverFlow()" title="返回" data-i18n-title="返回" aria-label="返回" data-i18n-aria-label="返回"><morph-icon data-icon="chevron-left" data-size="22" data-stroke="2"></morph-icon></button>
+      <div class="cover-flow-heading">
+        <div class="play-top-title">COVER FLOW</div>
+        <div class="cover-flow-count" id="coverFlowCount">0 / 0</div>
+      </div>
+      <div class="cover-flow-hint" data-i18n="← → 滑动封面 · 单击选中封面播放 · 空格 暂停/播放 · Esc 返回">← → 滑动封面 · 单击选中封面播放 · 空格 暂停/播放 · Esc 返回</div>
+    </div>
+    <div class="cover-flow-stage" id="coverFlowStage">
+      <div class="cover-flow-glow" id="coverFlowGlow" aria-hidden="true"></div>
+      <div class="cover-flow-track" id="coverFlowTrack"></div>
+    </div>
+    <button class="cover-flow-nav prev" id="coverFlowPrev" onclick="stepCoverFlow(-1)" title="上一张封面" data-i18n-title="上一张封面" aria-label="上一张封面" data-i18n-aria-label="上一张封面"><span aria-hidden="true">‹</span></button>
+    <button class="cover-flow-nav next" id="coverFlowNext" onclick="stepCoverFlow(1)" title="下一张封面" data-i18n-title="下一张封面" aria-label="下一张封面" data-i18n-aria-label="下一张封面"><span aria-hidden="true">›</span></button>
+    <div class="cover-flow-footer">
+      <div class="cover-flow-badge" id="coverFlowState">正在播放</div>
+      <div class="cover-flow-title" id="coverFlowTitle"></div>
+      <div class="cover-flow-sub" id="coverFlowSub"></div>
+    </div>
+  </div>
 </div>
 <audio id="audio"></audio>
 <div id="toast" class="toast hidden"></div>
