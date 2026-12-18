@@ -71,6 +71,7 @@ SOFTWARE.
 | reqwest | MIT / Apache-2.0 | HTTP client |
 | serde / serde_json | MIT / Apache-2.0 | Serialization |
 | Lofty | MIT / Apache-2.0 | Audio metadata and cover writing |
+| image | MIT / Apache-2.0 | Cover decoding, resizing and JPEG conversion |
 | windows / windows-sys | MIT / Apache-2.0 | Windows API, WinRT, SMTC bindings |
 | qrcode | MIT / Apache-2.0 | QR code rendering |
 | rand, regex, url, chrono, flate2, futures-util | MIT / Apache-2.0 | Common utilities |

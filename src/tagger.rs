@@ -27,6 +27,83 @@ pub fn validate_audio(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("音频文件校验失败: {e}"))
 }
 
+/// Ensure a cover image is a JPEG of exactly `size` × `size`.
+///
+/// Downloads cap embedded covers at 500×500 JPEG.  If the fetched image is a
+/// different format (PNG/WebP/GIF), a different size, or non-square, decode it,
+/// center-crop to a square, resize with Lanczos3 and re-encode as JPEG.
+pub fn ensure_cover_jpeg(bytes: &[u8], size: u32, quality: u8) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() { return Err("封面内容为空".into()); }
+    // Fast path: already a JPEG with the exact requested dimensions.
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            if let Ok((w, h)) = reader.into_dimensions() {
+                if w == size && h == size { return Ok(bytes.to_vec()); }
+            }
+        }
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| format!("封面解码失败: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 { return Err("封面尺寸无效".into()); }
+    let side = w.min(h);
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let mut square = image::RgbImage::new(side, side);
+    for y in 0..side {
+        for x in 0..side {
+            let p = rgba.get_pixel(x + ox, y + oy);
+            let a = p[3] as u32;
+            // Transparent pixels are composited onto white before JPEG encoding
+            // (JPEG has no alpha channel).
+            let blend = |c: u8| -> u8 { ((c as u32 * a + 255 * (255 - a)) / 255) as u8 };
+            square.put_pixel(x, y, image::Rgb([blend(p[0]), blend(p[1]), blend(p[2])]));
+        }
+    }
+    let resized = image::imageops::resize(&square, size, size, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(40, 100));
+    encoder.encode_image(&resized).map_err(|e| format!("封面转码失败: {e}"))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_is_converted_to_exact_jpeg() {
+        // Non-square PNG with alpha -> 500×500 JPEG.
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_fn(640, 360, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 120, if x < 80 { 128 } else { 255 }])
+        });
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let jpeg = ensure_cover_jpeg(&png, 500, 88).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
+            .with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert_eq!((w, h), (500, 500));
+
+        // A 500×500 JPEG passes through unchanged.
+        let same = ensure_cover_jpeg(&jpeg, 500, 88).unwrap();
+        assert_eq!(same, jpeg);
+
+        // Oversized JPEG is resized to 500×500.
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(800, 800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        }));
+        let mut big_jpg = Vec::new();
+        big.write_to(&mut std::io::Cursor::new(&mut big_jpg), image::ImageFormat::Jpeg).unwrap();
+        let converted = ensure_cover_jpeg(&big_jpg, 500, 88).unwrap();
+        let (w2, h2) = image::ImageReader::new(std::io::Cursor::new(&converted))
+            .with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert_eq!((w2, h2), (500, 500));
+    }
+}
+
 pub fn write_metadata(
     path: &Path,
     meta: &SongMeta,

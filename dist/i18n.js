@@ -249,7 +249,6 @@
     '取消收藏': 'Remove from favorites',
     'Cover Flow': 'Cover Flow',
     '单击封面播放': 'Click cover to play',
-    '← → 滑动封面 · 单击选中封面播放 · 空格 暂停/播放 · Esc 返回': '← → Slide covers · Click the selected cover to play · Space Play/Pause · Esc Back',
     '上一张封面': 'Previous cover',
     '下一张封面': 'Next cover',
     '收藏（暂无播放歌曲）': 'Favorite (nothing playing)',

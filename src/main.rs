@@ -1174,7 +1174,10 @@ async fn download_song(
                 None
             } else {
                 match fetch_cover_bytes(&state.client, &pic_url, Some("https://music.163.com/")).await {
-                    Ok(bytes) => Some(bytes),
+                    Ok(bytes) => match tagger::ensure_cover_jpeg(&bytes, 500, 88) {
+                        Ok(jpeg) => Some(jpeg),
+                        Err(e) => { notes.push(e); None }
+                    },
                     Err(e) => { notes.push(e); None }
                 }
             }
@@ -1470,7 +1473,6 @@ async fn qq_download(
     let artist = raw["singer"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default();
     let album = raw["album"]["name"].as_str().filter(|s| !s.is_empty())
         .or_else(|| raw["album"]["title"].as_str()).unwrap_or("");
-    let cover_url = qqmusic::cover_url(&raw, 500);
     let expected_size = qqmusic::expected_size(&raw, &actual_quality);
     let base = format_song_name(&settings.qq_naming, title, &artist);
     let (dir, dir_warning) = resolve_download_dir(&mut settings, true);
@@ -1577,14 +1579,32 @@ async fn qq_download(
     let embed_text = if want_embed && !lyric_text.is_empty() { Some(lyric_text.as_str()) } else { None };
     if write_metadata || embed_text.is_some() {
         let cover = if write_metadata {
-            if cover_url.is_empty() {
+            // Fetch the highest-quality QQ cover available (R1200/R800 fallback
+            // to R500), then normalize to exactly 500×500 JPEG before embedding.
+            let mut candidates: Vec<String> = Vec::new();
+            for size in [1200u32, 800, 500] {
+                let u = qqmusic::cover_url(&raw, size);
+                if !u.is_empty() && !candidates.contains(&u) { candidates.push(u); }
+            }
+            if candidates.is_empty() {
                 notes.push("缺少封面地址".into());
                 None
             } else {
-                match fetch_cover_bytes(&state.client, &cover_url, Some("https://y.qq.com/")).await {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) => { notes.push(e); None }
+                let mut last_err = String::new();
+                let mut picked: Option<Vec<u8>> = None;
+                for u in candidates {
+                    match fetch_cover_bytes(&state.client, &u, Some("https://y.qq.com/")).await {
+                        Ok(bytes) => match tagger::ensure_cover_jpeg(&bytes, 500, 88) {
+                            Ok(jpeg) => { picked = Some(jpeg); break; }
+                            Err(e) => last_err = e,
+                        },
+                        Err(e) => last_err = e,
+                    }
                 }
+                if picked.is_none() {
+                    notes.push(if last_err.is_empty() { "封面获取失败".into() } else { last_err });
+                }
+                picked
             }
         } else { None };
         let year = raw["time_public"].as_str().filter(|s| !s.is_empty())
