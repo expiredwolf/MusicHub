@@ -23,6 +23,7 @@ const state = {
   homePlatform: 'ne',
   searchPlatform: 'ne',
   libraryPlatform: 'ne',
+  libraryScroll: { ne: { liked: 0, playlists: 0 }, qq: { liked: 0, playlists: 0 } },
   lists: {},
   cache: { ne: { home: null, library: null }, qq: { home: null, library: null } },
   currentLibrary: null,
@@ -32,12 +33,20 @@ const state = {
     mode: 'list', history: [],
     lyricLines: [], wordTimed: false, activeLyric: -1, actualQuality: '',
     lyricReqId: 0, coverReqId: 0, playReqId: 0, queueOpen: false,
+    lyricEls: [], lyricWordEls: [], lyricZoom: 1,
   },
-  coverFlow: { open: false, index: 0, queue: [], size: 0 },
+  coverFlow: { open: false, index: 0, queue: [], size: 0, lyricVisible: false, lyricLine: -2, lyricLinesRef: null, lyricWords: [], lyricFitWidth: 0 },
   coverDataCache: new Map(),
   coverColorCache: new Map(),
   loginTab: 'netease',
   loginTimer: null,
+};
+
+const spectrumState = {
+  ctx: null, sourceNode: null, splitter: null, silentGain: null,
+  analyserL: null, analyserR: null, freqL: null, freqR: null,
+  bands: 48, curL: null, curR: null, targetL: null, targetR: null,
+  canvas: null, ctx2d: null, w: 0, h: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -145,7 +154,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.16');
+  const display = formatAppVersion(v || '1.0.23');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -165,6 +174,18 @@ function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n-aria-label]').forEach(el => { el.setAttribute('aria-label', tr(el.dataset.i18nAriaLabel)); });
   const note = $('settingsNote');
   if (note) note.innerHTML = tr(SETTINGS_NOTE_KEY);
+  // The Cover Flow lyric mode options use the same Chinese words as other UI
+  // strings ("关闭" = Close), so translate them contextually here.
+  const en = state.language === 'en';
+  const optLabels = [
+    ['#setCoverflowLyrics', { auto: en ? 'Auto' : '自动', on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
+    ['#setSpectrumEnabled', { on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
+  ];
+  for (const [sel, labels] of optLabels) {
+    document.querySelectorAll(sel + ' option').forEach(opt => {
+      if (labels[opt.value]) opt.textContent = labels[opt.value];
+    });
+  }
 }
 function viewMetaFor(view) {
   switch (view) {
@@ -348,6 +369,9 @@ function cyclePlayOrder() {
 // retried only while their row is inside the current visible list viewport;
 // off-screen rows keep their URL in data-cover-src and are never preloaded.
 const COVER_RETRY_DELAYS = [700, 1500, 3000, 5000, 8000, 12000];
+// Keep enough proxied cover data URLs for the Cover Flow window plus the
+// current play/meta covers, without retaining dozens of large base64 strings.
+const COVER_DATA_CACHE_MAX = 16;
 const listCoverObservers = new WeakMap();
 const listCoverState = new WeakMap();
 
@@ -357,7 +381,7 @@ async function fetchCoverData(url) {
   if (cached) return cached;
   try {
     const dataUrl = await invoke('fetch_cover', { url });
-    if (dataUrl) { cacheSet(state.coverDataCache, url, dataUrl, 40); return dataUrl; }
+    if (dataUrl) { cacheSet(state.coverDataCache, url, dataUrl, COVER_DATA_CACHE_MAX); return dataUrl; }
   } catch (_) {}
   return '';
 }
@@ -519,7 +543,7 @@ function beginCoverLoad(img, container) {
   if (cached) { finishProxy(cached); return; }
   invoke('fetch_cover', { url }).then(dataUrl => {
     if (!alive()) return '';
-    if (dataUrl) cacheSet(state.coverDataCache, url, dataUrl, 40);
+    if (dataUrl) cacheSet(state.coverDataCache, url, dataUrl, COVER_DATA_CACHE_MAX);
     return dataUrl || '';
   }).catch(() => '').then(finishProxy);
 }
@@ -748,17 +772,37 @@ async function loadHomeContent(force = false) {
 
 function renderLibraryData(data) {
   state.currentLibrary = data;
-  renderSongs($('likedList'), data.liked, tr('还没有喜欢的歌曲'));
-  $('likedSub').textContent = tr('共 {n} 首 · {platform}', { n: data.liked.length, platform: data.platform === 'qq' ? tr('QQ 音乐') : tr('网易云音乐') });
-  $('playlistSub').textContent = tr('共 {n} 个歌单', { n: data.lists.length });
+  const platform = data.platform === 'qq' ? 'qq' : 'ne';
+  const scroll = state.libraryScroll[platform] || (state.libraryScroll[platform] = { liked: 0, playlists: 0 });
+  const likedEl = $('likedList');
   const cards = $('playlistCards');
-  if (!data.lists.length) { cards.className = 'playlist-grid empty-state'; cards.innerHTML = tr('暂无歌单'); setupLazyCovers(cards); return; }
-  cards.className = 'playlist-grid';
-  cards.innerHTML = data.lists.map(p => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
-    ${p.cover ? `<img class="lazy-cover" alt="" data-cover-src="${esc(p.cover)}" decoding="async">` : '<div class="song-cover"></div>'}
-    <div style="min-width:0"><div class="playlist-name">${esc(p.name)}</div><div class="playlist-sub">${esc(tr('{creator} · {count} 首', { creator: p.creator || '', count: p.count }))}${p.subscribed ? tr(' · 收藏') : ''}</div></div>
-  </button>`).join('');
-  setupLazyCovers(cards);
+  renderSongs(likedEl, data.liked, tr('还没有喜欢的歌曲'));
+  $('likedSub').textContent = tr('共 {n} 首 · {platform}', { n: data.liked.length, platform: platform === 'qq' ? tr('QQ 音乐') : tr('网易云音乐') });
+  $('playlistSub').textContent = tr('共 {n} 个歌单', { n: data.lists.length });
+  if (!data.lists.length) {
+    cards.className = 'playlist-grid empty-state';
+    cards.innerHTML = tr('暂无歌单');
+    setupLazyCovers(cards);
+  } else {
+    cards.className = 'playlist-grid';
+    cards.innerHTML = data.lists.map(p => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
+      ${p.cover ? `<img class="lazy-cover" alt="" data-cover-src="${esc(p.cover)}" decoding="async">` : '<div class="song-cover"></div>'}
+      <div style="min-width:0"><div class="playlist-name">${esc(p.name)}</div><div class="playlist-sub">${esc(tr('{creator} · {count} 首', { creator: p.creator || '', count: p.count }))}${p.subscribed ? tr(' · 收藏') : ''}</div></div>
+    </button>`).join('');
+    setupLazyCovers(cards);
+  }
+  // Each platform keeps its own list scroll positions; switching platforms
+  // restores that platform's position instead of inheriting the other one.
+  const restoreScroll = () => {
+    likedEl.scrollTop = scroll.liked || 0;
+    cards.scrollTop = scroll.playlists || 0;
+  };
+  restoreScroll();
+  requestAnimationFrame(() => {
+    if (state.view !== 'library') return;
+    if ((state.libraryPlatform === 'qq' ? 'qq' : 'ne') !== platform) return;
+    restoreScroll();
+  });
 }
 
 function rebuildLikedSet(platform, liked) {
@@ -1255,6 +1299,8 @@ function renderSettings() {
   set('setQqDir', s.qq_dir || dirs.qq || '');
   set('setQqNaming', s.qq_naming || NAMING_DEFAULT);
   set('setLanguage', state.language || s.language || 'zh');
+  set('setCoverflowLyrics', s.coverflow_lyrics || 'auto');
+  set('setSpectrumEnabled', s.spectrum_enabled === false ? 'off' : 'on');
   const neDir = $('setNeDir'), qqDir = $('setQqDir');
   const musicDefault = tr('默认：系统 Music 文件夹');
   if (neDir) neDir.placeholder = dirs.ne ? tr('默认：{dir}', { dir: dirs.ne }) : musicDefault;
@@ -1271,11 +1317,18 @@ async function saveSettings() {
     netease_dir: $('setNeDir').value.trim(), qq_dir: $('setQqDir').value.trim(),
     netease_naming: $('setNeNaming').value.trim() || NAMING_DEFAULT, qq_naming: $('setQqNaming').value.trim() || NAMING_DEFAULT,
     language: $('setLanguage') ? $('setLanguage').value : state.language,
+    coverflow_lyrics: $('setCoverflowLyrics') ? $('setCoverflowLyrics').value : 'auto',
+    spectrum_enabled: $('setSpectrumEnabled') ? $('setSpectrumEnabled').value !== 'off' : true,
   };
   const st = $('settingsStatus');
+  // If the spectrum was just switched on, unlock the AudioContext during
+  // this click gesture before the async settings save completes.
+  if (s.spectrum_enabled) warmSpectrumAudio();
   try {
     state.settings = await invoke('save_settings', { settings: s });
     renderSettings();
+    if (state.coverFlow && state.coverFlow.open) syncCoverFlowLyric(true);
+    applySpectrumSetting();
     st.textContent = tr('设置已保存'); st.className = 'login-status ok';
     toast(tr('设置已保存'), 'ok');
   } catch (e) { st.textContent = String(e); st.className = 'login-status err'; }
@@ -1913,6 +1966,15 @@ function createCoverFlowItem(idx) {
 }
 
 let cfDrag = null;
+function clearCoverFlowTrack() {
+  const track = $('coverFlowTrack');
+  if (!track) return;
+  for (const el of track.children) {
+    const img = el.querySelector('img');
+    if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
+  }
+  track.innerHTML = '';
+}
 function layoutCoverFlow() {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
@@ -1944,7 +2006,11 @@ function layoutCoverFlow() {
   const hi = Math.min(cf.queue.length - 1, cf.index + win);
   for (const el of Array.from(track.children)) {
     const idx = Number(el.dataset.cfIndex);
-    if (idx < lo || idx > hi) el.remove();
+    if (idx < lo || idx > hi) {
+      const img = el.querySelector('img');
+      if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
+      el.remove();
+    }
   }
   const existing = new Set(Array.from(track.children, el => Number(el.dataset.cfIndex)));
   for (let idx = lo; idx <= hi; idx++) {
@@ -1987,6 +2053,7 @@ function layoutCoverFlow() {
   const flow = $('coverFlow');
   if (flow) flow.classList.toggle('cf-paused', !audioEl().src || audioEl().paused);
   updateCoverFlowMeta();
+  syncCoverFlowLyric();
 }
 
 function openCoverFlow() {
@@ -2007,6 +2074,15 @@ function openCoverFlow() {
   cf.sliding = false;
   cf.slideTarget = cf.index;
   cf.slideToken = (cf.slideToken || 0) + 1;
+  cf.lyricVisible = false;
+  cf.lyricLine = -2;
+  cf.lyricLinesRef = null;
+  cf.lyricWords = [];
+  cf.lyricFitWidth = 0;
+  stopCoverFlowLyricLoop();
+  stopPlayerControlsIdleTimer();
+  const pvNow = $('playView');
+  if (pvNow) pvNow.classList.remove('controls-idle');
   clearCoverFlowSlideAnims();
   cfDrag = null;
   const ae = document.activeElement;
@@ -2019,8 +2095,7 @@ function openCoverFlow() {
   if (pv) pv.classList.add('cover-flow-open');
   const flow = $('coverFlow');
   if (flow) flow.classList.remove('hidden', 'cf-dragging', 'cf-paused');
-  const track = $('coverFlowTrack');
-  if (track) track.innerHTML = '';
+  clearCoverFlowTrack();
   applyCoverFlowGlow(DEFAULT_THEME);
   layoutCoverFlow();
   requestAnimationFrame(() => { if (state.coverFlow.open) layoutCoverFlow(); });
@@ -2037,8 +2112,21 @@ function closeCoverFlow() {
   if (flow) flow.classList.remove('cf-dragging');
   const pv = $('playView');
   if (pv) pv.classList.remove('cover-flow-open');
-  const track = $('coverFlowTrack');
-  if (track) track.innerHTML = '';
+  clearCoverFlowTrack();
+  stopCoverFlowLyricLoop();
+  const lyricEl = $('coverFlowLyric');
+  if (lyricEl) {
+    lyricEl.classList.add('hidden');
+    lyricEl.innerHTML = '';
+    lyricEl.classList.remove('is-empty');
+    lyricEl.style.fontSize = '';
+  }
+  cf.lyricVisible = false;
+  cf.lyricLine = -2;
+  cf.lyricLinesRef = null;
+  cf.lyricWords = [];
+  cf.lyricFitWidth = 0;
+  requestAnimationFrame(resumePlayerAfterCoverFlow);
 }
 
 function setCoverFlowIndex(idx) {
@@ -2144,6 +2232,39 @@ function endCoverFlowDrag(e) {
 }
 
 // ---------- Full player view ----------
+const PLAY_CONTROLS_IDLE_MS = 3000;
+let playIdleTimer = null;
+function playerControlsIdleAllowed() {
+  const pv = $('playView');
+  if (!pv || pv.classList.contains('hidden')) return false;
+  if (state.coverFlow && state.coverFlow.open) return false;
+  if (state.player.queueOpen) return false;
+  if (document.querySelector('.modal-mask:not(.hidden)')) return false;
+  return true;
+}
+function stopPlayerControlsIdleTimer() {
+  if (playIdleTimer) { clearTimeout(playIdleTimer); playIdleTimer = null; }
+}
+function resetPlayerControlsIdleTimer() {
+  stopPlayerControlsIdleTimer();
+  if (!playerControlsIdleAllowed()) return;
+  playIdleTimer = setTimeout(() => {
+    playIdleTimer = null;
+    if (!playerControlsIdleAllowed()) return;
+    const pv = $('playView');
+    if (pv) pv.classList.add('controls-idle');
+  }, PLAY_CONTROLS_IDLE_MS);
+}
+function wakePlayerControls() {
+  if (!playerControlsIdleAllowed()) return;
+  const pv = $('playView');
+  if (pv) pv.classList.remove('controls-idle');
+  resetPlayerControlsIdleTimer();
+}
+function onPlayerPointerActivity() {
+  if (!playerControlsIdleAllowed()) return;
+  wakePlayerControls();
+}
 function openPlayerView() {
   if (!state.player.current) {
     toast(tr('还没有播放歌曲，请先点击歌曲播放'), 'err');
@@ -2152,15 +2273,20 @@ function openPlayerView() {
   $('playView').classList.remove('hidden');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
+  warmSpectrumAudio();
   fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
   syncPlayView(true);
   updateProgressUI(audioEl());
   state.player.activeLyric = -1;
   syncPlayLyrics();
+  wakePlayerControls();
+  applySpectrumSetting();
   startPlayerLoop();
 }
 function closePlayerView() {
   closeCoverFlow();
+  stopPlayerControlsIdleTimer();
+  $('playView').classList.remove('controls-idle');
   $('playView').classList.add('hidden');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
@@ -2170,7 +2296,14 @@ function togglePlaylistPanel(force) {
   const show = typeof force === 'boolean' ? force : panel.classList.contains('hidden');
   panel.classList.toggle('hidden', !show);
   state.player.queueOpen = show;
-  if (show) renderPlayQueue();
+  if (show) {
+    stopPlayerControlsIdleTimer();
+    const pv = $('playView');
+    if (pv) pv.classList.remove('controls-idle');
+    renderPlayQueue();
+  } else {
+    resetPlayerControlsIdleTimer();
+  }
 }
 function renderPlayQueue() {
   const list = state.player.queue || [];
@@ -2229,29 +2362,50 @@ function syncPlayView(forceMeta = false) {
 }
 function updateProgressUI(a) {
   const d = isFinite(a.duration) ? a.duration : 0;
-  const pct = d ? (a.currentTime / d * 100) : 0;
+  const cur = Number(a.currentTime) || 0;
+  const pct = d ? (cur / d * 100) : 0;
+  // The range inputs use step 0.1; write only when the sanitized value changes.
+  const pctVal = Math.round(pct * 10) / 10;
   const pb = $('progressBar'), pp = $('playProgress');
-  if (pb) pb.value = pct;
-  if (pp) pp.value = pct;
-  $('timeCur').textContent = fmtDuration(a.currentTime);
-  $('timeDur').textContent = fmtDuration(d);
-  $('playTimeCur').textContent = fmtDuration(a.currentTime);
-  $('playTimeDur').textContent = fmtDuration(d);
+  if (pb && pb._lastPct !== pctVal) { pb._lastPct = pctVal; pb.value = pctVal; }
+  if (pp && pp._lastPct !== pctVal) { pp._lastPct = pctVal; pp.value = pctVal; }
+  const curStr = fmtDuration(cur), durStr = fmtDuration(d);
+  const tc = $('timeCur'); if (tc && tc.textContent !== curStr) tc.textContent = curStr;
+  const td = $('timeDur'); if (td && td.textContent !== durStr) td.textContent = durStr;
+  const pc = $('playTimeCur'); if (pc && pc.textContent !== curStr) pc.textContent = curStr;
+  const pd = $('playTimeDur'); if (pd && pd.textContent !== durStr) pd.textContent = durStr;
 }
 let playerLoopStarted = false;
+function playerLoopWanted() {
+  const a = audioEl();
+  return !$('playView').classList.contains('hidden')
+    && !(state.coverFlow && state.coverFlow.open)
+    && !!a.src && !a.paused && !a.ended;
+}
 function startPlayerLoop() {
-  if (playerLoopStarted) return;
+  if (playerLoopStarted || !playerLoopWanted()) return;
   playerLoopStarted = true;
   const tick = () => {
-    if (!$('playView').classList.contains('hidden')) {
-      updateProgressUI(audioEl());
-      syncPlayLyrics();
-      requestAnimationFrame(tick);
-    } else {
+    if (!playerLoopWanted()) {
       playerLoopStarted = false;
+      return;
     }
+    updateProgressUI(audioEl());
+    syncPlayLyrics();
+    updatePlaySpectrum();
+    requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
+}
+function resumePlayerAfterCoverFlow() {
+  if (state.coverFlow && state.coverFlow.open) return;
+  if ($('playView').classList.contains('hidden')) return;
+  const a = audioEl();
+  updateProgressUI(a);
+  syncPlayLyrics();
+  wakePlayerControls();
+  if (!a.paused) { updatePlaySpectrum(); startPlayerLoop(); }
+  else drawPlaySpectrumIdle();
 }
 
 async function loadPlayerLyrics(s) {
@@ -2259,8 +2413,11 @@ async function loadPlayerLyrics(s) {
   state.player.lyricLines = [];
   state.player.wordTimed = false;
   state.player.activeLyric = -1;
+  state.player.lyricEls = [];
+  state.player.lyricWordEls = [];
   const box = $('playLyrics');
   if (box) box.innerHTML = `<div class="play-lyrics-empty">${tr('正在加载歌词…')}</div>`;
+  syncCoverFlowLyric(true);
   try {
     const data = await invoke('get_rich_lyrics', { source: songSource(s), key: songKey(s) });
     if (reqId !== state.player.lyricReqId) return;
@@ -2270,14 +2427,23 @@ async function loadPlayerLyrics(s) {
   } catch (e) {
     if (reqId !== state.player.lyricReqId) return;
     state.player.lyricLines = [];
+    state.player.lyricEls = [];
+    state.player.lyricWordEls = [];
     if (box) box.innerHTML = `<div class="play-lyrics-empty">${tr('暂无歌词')}</div>`;
+    syncCoverFlowLyric(true);
   }
 }
 function renderPlayLyrics() {
   const box = $('playLyrics');
   if (!box) return;
   const lines = state.player.lyricLines || [];
-  if (!lines.length) { box.innerHTML = `<div class="play-lyrics-empty">${tr('暂无歌词')}</div>`; return; }
+  if (!lines.length) {
+    box.innerHTML = `<div class="play-lyrics-empty">${tr('暂无歌词')}</div>`;
+    state.player.lyricEls = [];
+    state.player.lyricWordEls = [];
+    syncCoverFlowLyric(true);
+    return;
+  }
   box.innerHTML = lines.map((l, i) => {
     const words = Array.isArray(l.words) && l.words.length
       ? l.words.map(w => `<span class="lyric-word" data-t="${Number(w.time) || 0}" data-e="${(Number(w.time) || 0) + (Number(w.duration) || 0)}">${esc(w.text)}</span>`).join('')
@@ -2285,13 +2451,26 @@ function renderPlayLyrics() {
     const trans = l.trans ? `<span class="play-lyric-trans">${esc(l.trans)}</span>` : '';
     return `<div class="play-lyric-line" data-i="${i}" data-time="${Number(l.time) || 0}" onclick="seekToTime(${Number(l.time) || 0})"><span class="play-lyric-orig">${words}</span>${trans}</div>`;
   }).join('');
+  // Cache the line / word nodes and their timestamps so per-frame syncing does
+  // not query the DOM or re-parse data attributes.
+  const lineEls = Array.from(box.querySelectorAll('.play-lyric-line'));
+  state.player.lyricEls = lineEls;
+  state.player.lyricWordEls = lineEls.map(el => {
+    const list = [];
+    for (const w of el.querySelectorAll('.lyric-word')) {
+      const t = Number(w.dataset.t) || 0;
+      list.push({ el: w, t, e: Number(w.dataset.e) || t, state: 0 });
+    }
+    return list;
+  });
   state.player.activeLyric = -1;
   syncPlayLyrics();
+  syncCoverFlowLyric(true);
 }
-function scrollLyricIntoCenter(box, el) {
+function scrollLyricIntoCenter(box, el, smooth = true) {
   if (!box || !el) return;
   const target = el.offsetTop - (box.clientHeight / 2) + (el.clientHeight / 2);
-  box.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+  box.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' });
 }
 function syncPlayLyrics() {
   const box = $('playLyrics');
@@ -2302,26 +2481,464 @@ function syncPlayLyrics() {
   const cur = Math.max(0, Number(audioEl().currentTime) || 0);
   let idx = -1;
   for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur) idx = i; else break; }
-  const lineEls = box.querySelectorAll('.play-lyric-line');
-  if (idx !== state.player.activeLyric) {
+  const lineEls = state.player.lyricEls || [];
+  const wordEls = state.player.lyricWordEls || [];
+  const prev = state.player.activeLyric;
+  if (idx !== prev) {
+    if (prev >= 0 && lineEls[prev]) lineEls[prev].classList.remove('active');
+    const prevWords = wordEls[prev];
+    if (prevWords) {
+      for (let i = 0; i < prevWords.length; i++) {
+        const w = prevWords[i];
+        if (w.state !== 0) { w.state = 0; w.el.classList.remove('sung', 'singing'); }
+      }
+    }
     state.player.activeLyric = idx;
-    lineEls.forEach((el, i) => el.classList.toggle('active', i === idx));
-    if (lineEls[idx]) scrollLyricIntoCenter(box, lineEls[idx]);
+    if (idx >= 0 && lineEls[idx]) {
+      lineEls[idx].classList.add('active');
+      scrollLyricIntoCenter(box, lineEls[idx]);
+    }
   }
-  const active = lineEls[idx];
-  box.querySelectorAll('.lyric-word.sung, .lyric-word.singing').forEach(w => {
-    if (!active || !active.contains(w)) w.classList.remove('sung', 'singing');
-  });
-  if (active) {
-    active.querySelectorAll('.lyric-word').forEach(w => {
-      const st = Number(w.dataset.t) || 0;
-      const en = Number(w.dataset.e) || st;
-      const sung = cur >= en;
-      const singing = !sung && cur >= st;
-      w.classList.toggle('sung', sung);
-      w.classList.toggle('singing', singing);
-    });
+  const words = idx >= 0 ? wordEls[idx] : null;
+  if (words) {
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      // 0 = upcoming, 1 = singing now, 2 = finished.
+      const s = cur >= w.e ? 2 : (cur >= w.t ? 1 : 0);
+      if (s !== w.state) {
+        w.state = s;
+        w.el.classList.toggle('sung', s === 2);
+        w.el.classList.toggle('singing', s === 1);
+      }
+    }
   }
+}
+
+// ---------- Cover Flow single-line lyrics ----------
+// In "auto" mode the line is shown only when the window is large enough to
+// leave room under the song info; "on" / "off" force it regardless of size.
+const COVER_FLOW_LYRIC_MIN_W = 820;
+const COVER_FLOW_LYRIC_MIN_H = 560;
+let cfLyricLoopStarted = false;
+let cfLyricRaf = 0;
+
+function coverFlowLyricMode() {
+  const m = state.settings && state.settings.coverflow_lyrics;
+  return (m === 'on' || m === 'off') ? m : 'auto';
+}
+function coverFlowLyricShouldShow() {
+  const mode = coverFlowLyricMode();
+  if (mode === 'off') return false;
+  if (mode === 'on') return true;
+  return window.innerWidth >= COVER_FLOW_LYRIC_MIN_W && window.innerHeight >= COVER_FLOW_LYRIC_MIN_H;
+}
+function stopCoverFlowLyricLoop() {
+  if (cfLyricRaf) { try { cancelAnimationFrame(cfLyricRaf); } catch (_) {} cfLyricRaf = 0; }
+  cfLyricLoopStarted = false;
+}
+function startCoverFlowLyricLoop() {
+  if (cfLyricLoopStarted) return;
+  const cf = state.coverFlow, a = audioEl();
+  if (!cf || !cf.open || !cf.lyricVisible || !(state.player.lyricLines || []).length) return;
+  if (!a.src || a.paused || a.ended) return;
+  cfLyricLoopStarted = true;
+  const tick = () => {
+    const c = state.coverFlow, au = audioEl();
+    if (!c || !c.open || !c.lyricVisible || !au.src || au.paused || au.ended) {
+      cfLyricLoopStarted = false;
+      cfLyricRaf = 0;
+      return;
+    }
+    syncCoverFlowLyric();
+    cfLyricRaf = requestAnimationFrame(tick);
+  };
+  cfLyricRaf = requestAnimationFrame(tick);
+}
+function fitCoverFlowLyricLine(el) {
+  if (!el) return;
+  el.style.fontSize = '';
+  if (!el.clientWidth) return;
+  const base = parseFloat(getComputedStyle(el).fontSize) || 18;
+  const sw = el.scrollWidth, cw = el.clientWidth;
+  if (sw > cw + 1) {
+    const size = Math.max(12, Math.floor(base * (cw / sw) * 10) / 10 - 0.2);
+    el.style.fontSize = size + 'px';
+  }
+}
+function syncCoverFlowLyric(force = false) {
+  const cf = state.coverFlow;
+  const el = $('coverFlowLyric');
+  if (!cf || !cf.open || !el) return;
+  const want = coverFlowLyricShouldShow();
+  if (!want) {
+    if (cf.lyricVisible !== false || el.innerHTML || !el.classList.contains('hidden')) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      el.classList.remove('is-empty');
+      el.style.fontSize = '';
+    }
+    cf.lyricVisible = false;
+    cf.lyricLine = -2;
+    cf.lyricLinesRef = null;
+    cf.lyricWords = [];
+    stopCoverFlowLyricLoop();
+    return;
+  }
+  if (cf.lyricVisible !== true) {
+    cf.lyricVisible = true;
+    cf.lyricLine = -2;
+    cf.lyricLinesRef = null;
+    cf.lyricWords = [];
+  }
+  const lines = state.player.lyricLines || [];
+  if (!lines.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    el.classList.remove('is-empty');
+    el.style.fontSize = '';
+    cf.lyricLine = -1;
+    cf.lyricWords = [];
+    cf.lyricLinesRef = lines;
+    stopCoverFlowLyricLoop();
+    return;
+  }
+  el.classList.remove('hidden');
+  const cur = Math.max(0, Number(audioEl().currentTime) || 0);
+  let idx = -1;
+  for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur) idx = i; else break; }
+  const lineChanged = force || cf.lyricLinesRef !== lines || cf.lyricLine !== idx;
+  if (lineChanged) {
+    cf.lyricLinesRef = lines;
+    cf.lyricLine = idx;
+    cf.lyricWords = [];
+    const line = idx >= 0 ? lines[idx] : null;
+    if (!line) {
+      el.innerHTML = '';
+      el.classList.add('is-empty');
+      el.style.fontSize = '';
+    } else {
+      el.classList.remove('is-empty');
+      const frag = document.createDocumentFragment();
+      if (Array.isArray(line.words) && line.words.length) {
+        for (const w of line.words) {
+          const t = Number(w.time) || 0;
+          const e = t + (Number(w.duration) || 0);
+          const span = document.createElement('span');
+          span.className = 'cf-lyric-word';
+          span.textContent = w.text || '';
+          frag.appendChild(span);
+          cf.lyricWords.push({ el: span, t, e, state: 0 });
+        }
+      } else {
+        frag.appendChild(document.createTextNode(line.text || ''));
+      }
+      el.replaceChildren(frag);
+      fitCoverFlowLyricLine(el);
+    }
+  }
+  // Same exact media-clock rules as the full player lyrics.
+  const words = cf.lyricWords || [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const s = cur >= w.e ? 2 : (cur >= w.t ? 1 : 0);
+    if (s !== w.state) {
+      w.state = s;
+      w.el.classList.toggle('sung', s === 2);
+      w.el.classList.toggle('singing', s === 1);
+    }
+  }
+  const a = audioEl();
+  if (a.src && !a.paused && !a.ended) startCoverFlowLyricLoop(); else stopCoverFlowLyricLoop();
+}
+
+// ---------- Player lyric zoom (Ctrl + +/- and Ctrl + mouse wheel) ----------
+const LYRIC_ZOOM_KEY = 'musichub.lyricScale';
+const LYRIC_ZOOM_MIN = 0.6;
+const LYRIC_ZOOM_MAX = 2.0;
+const LYRIC_ZOOM_STEP = 0.1;
+function loadLyricZoom() {
+  try {
+    const v = Number(localStorage.getItem(LYRIC_ZOOM_KEY));
+    if (Number.isFinite(v) && v > 0) return Math.round(Math.max(LYRIC_ZOOM_MIN, Math.min(LYRIC_ZOOM_MAX, v)) * 100) / 100;
+  } catch (_) {}
+  return 1;
+}
+function recenterActiveLyric(instant = true) {
+  const box = $('playLyrics');
+  if (!box || $('playView').classList.contains('hidden')) return;
+  if (state.coverFlow && state.coverFlow.open) return;
+  const el = (state.player.lyricEls || [])[state.player.activeLyric];
+  if (el) scrollLyricIntoCenter(box, el, !instant);
+}
+function applyLyricZoom(scale, persist = false) {
+  const v = Math.round(Math.max(LYRIC_ZOOM_MIN, Math.min(LYRIC_ZOOM_MAX, Number(scale) || 1)) * 100) / 100;
+  state.player.lyricZoom = v;
+  document.documentElement.style.setProperty('--lyric-scale', String(v));
+  if (persist) { try { localStorage.setItem(LYRIC_ZOOM_KEY, String(v)); } catch (_) {} }
+  recenterActiveLyric(true);
+}
+function zoomLyrics(delta) {
+  const next = Math.round((state.player.lyricZoom + delta * LYRIC_ZOOM_STEP) * 100) / 100;
+  const clamped = Math.round(Math.max(LYRIC_ZOOM_MIN, Math.min(LYRIC_ZOOM_MAX, next)) * 100) / 100;
+  if (clamped === state.player.lyricZoom) return;
+  applyLyricZoom(clamped, true);
+}
+function handleLyricZoomKey(e) {
+  if (!e.ctrlKey || e.metaKey || e.altKey) return false;
+  const pv = $('playView');
+  if (!pv || pv.classList.contains('hidden')) return false;
+  if (document.querySelector('.modal-mask:not(.hidden)')) return false;
+  const code = e.code || '';
+  const key = e.key || '';
+  let dir = 0;
+  if (code === 'Equal' || code === 'NumpadAdd' || key === '+' || key === '=') dir = 1;
+  else if (code === 'Minus' || code === 'NumpadSubtract' || key === '-' || key === '_') dir = -1;
+  if (!dir) return false;
+  e.preventDefault();
+  if (!(state.coverFlow && state.coverFlow.open)) zoomLyrics(dir);
+  return true;
+}
+let lyricWheelAccum = 0;
+let lyricWheelResetTimer = null;
+function onPlayerLyricWheel(e) {
+  if (!e.ctrlKey) return;
+  const pv = $('playView');
+  if (!pv || pv.classList.contains('hidden')) return;
+  if (document.querySelector('.modal-mask:not(.hidden)')) return;
+  e.preventDefault();
+  if (state.coverFlow && state.coverFlow.open) return;
+  const unit = e.deltaMode === 1 ? 40 : (e.deltaMode === 2 ? 800 : 1);
+  const dy = (Number(e.deltaY) || 0) * unit;
+  if (!dy) return;
+  // Reverse direction immediately instead of carrying a stale remainder.
+  if ((lyricWheelAccum > 0 && dy < 0) || (lyricWheelAccum < 0 && dy > 0)) lyricWheelAccum = 0;
+  lyricWheelAccum += dy;
+  if (lyricWheelResetTimer) clearTimeout(lyricWheelResetTimer);
+  lyricWheelResetTimer = setTimeout(() => { lyricWheelAccum = 0; lyricWheelResetTimer = null; }, 180);
+  let steps = 0;
+  while (Math.abs(lyricWheelAccum) >= 100 && steps < 3) {
+    const dir = lyricWheelAccum < 0 ? 1 : -1;
+    zoomLyrics(dir);
+    lyricWheelAccum += dir * 100;
+    steps++;
+  }
+}
+
+// ---------- Realtime left/right channel spectrum ----------
+const SPECTRUM_RIGHT_OPACITY = 0.55;
+const SPECTRUM_RIGHT_SCALE = 1.12;
+function spectrumSettingEnabled() {
+  return !(state.settings && state.settings.spectrum_enabled === false);
+}
+function warmSpectrumAudio() {
+  if (!spectrumSettingEnabled()) return false;
+  if (!('AudioContext' in window || 'webkitAudioContext' in window)) return false;
+  const sp = spectrumState;
+  try {
+    if (!sp.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      sp.ctx = new AC();
+      sp.ctx.addEventListener('statechange', () => {
+        if (sp.ctx && sp.ctx.state === 'running') {
+          ensureSpectrumAudioGraph();
+          if (!$('playView').classList.contains('hidden') && !audioEl().paused) updatePlaySpectrum();
+        }
+      });
+    }
+    if (sp.ctx.state === 'suspended') {
+      const p = sp.ctx.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+    return sp.ctx.state === 'running';
+  } catch (_) { return false; }
+}
+function ensureSpectrumAudioGraph() {
+  const sp = spectrumState;
+  if (sp.sourceNode) return true;
+  if (!spectrumSettingEnabled()) return false;
+  if (!sp.ctx || sp.ctx.state !== 'running') return false;
+  const a = audioEl();
+  if (!a || !a.src || a.readyState < 1) return false;
+  try {
+    const src = sp.ctx.createMediaElementSource(a);
+    const splitter = sp.ctx.createChannelSplitter(2);
+    const anL = sp.ctx.createAnalyser();
+    const anR = sp.ctx.createAnalyser();
+    anL.fftSize = 2048; anR.fftSize = 2048;
+    anL.smoothingTimeConstant = 0.72; anR.smoothingTimeConstant = 0.72;
+    anL.minDecibels = -95; anR.minDecibels = -95;
+    anL.maxDecibels = -10; anR.maxDecibels = -10;
+    const silent = sp.ctx.createGain();
+    silent.gain.value = 0;
+    // Direct source -> destination keeps playback audible; the splitter /
+    // analyser branch passes through a silent gain so it is processed without
+    // duplicating the sound.
+    src.connect(sp.ctx.destination);
+    src.connect(splitter);
+    splitter.connect(anL, 0);
+    splitter.connect(anR, 1);
+    anL.connect(silent);
+    anR.connect(silent);
+    silent.connect(sp.ctx.destination);
+    sp.sourceNode = src;
+    sp.splitter = splitter;
+    sp.silentGain = silent;
+    sp.analyserL = anL;
+    sp.analyserR = anR;
+    sp.freqL = new Float32Array(anL.frequencyBinCount);
+    sp.freqR = new Float32Array(anR.frequencyBinCount);
+    if (!sp.curL) {
+      const n = sp.bands;
+      sp.curL = new Float32Array(n);
+      sp.curR = new Float32Array(n);
+      sp.targetL = new Float32Array(n);
+      sp.targetR = new Float32Array(n);
+    }
+    return true;
+  } catch (_) { return false; }
+}
+function applySpectrumSetting() {
+  const wrap = $('playSpectrumWrap');
+  if (!wrap) return;
+  const enabled = spectrumSettingEnabled();
+  wrap.classList.toggle('hidden', !enabled);
+  if (!enabled) {
+    const sp = spectrumState;
+    if (sp.ctx2d && sp.canvas) { try { sp.ctx2d.clearRect(0, 0, sp.canvas.width, sp.canvas.height); } catch (_) {} }
+    return;
+  }
+  if (!$('playView').classList.contains('hidden') && !(state.coverFlow && state.coverFlow.open)) {
+    const a = audioEl();
+    if (a.src && !a.paused && !a.ended) updatePlaySpectrum();
+    else drawPlaySpectrumIdle();
+  }
+}
+function ensureSpectrumCanvas() {
+  const sp = spectrumState;
+  const canvas = $('playSpectrum');
+  if (!canvas) return false;
+  if (sp.canvas !== canvas || !sp.ctx2d) {
+    sp.canvas = canvas;
+    sp.ctx2d = canvas.getContext('2d');
+  }
+  if (!sp.ctx2d) return false;
+  const cw = Math.max(1, canvas.clientWidth || 560);
+  const ch = Math.max(1, canvas.clientHeight || 52);
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const bw = Math.max(1, Math.round(cw * dpr));
+  const bh = Math.max(1, Math.round(ch * dpr));
+  if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
+  sp.w = cw; sp.h = ch;
+  sp.ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return true;
+}
+function spectrumThemeRgb() {
+  return (document.documentElement.style.getPropertyValue('--theme-rgb') || DEFAULT_THEME).trim() || DEFAULT_THEME;
+}
+function fillSpectrumArea(ctx, vals, cw, ch, color, alpha, scale = 1) {
+  const n = vals.length;
+  if (!n) return;
+  const inset = 2;
+  const baseY = ch - 3;
+  const maxH = Math.max(4, ch - 8);
+  const step = (cw - inset * 2) / (n - 1 || 1);
+  const pts = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(1, vals[i] * scale));
+    pts[i] = [inset + i * step, baseY - v * maxH];
+  }
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], baseY);
+  ctx.lineTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < n - 1; i++) {
+    const xc = (pts[i][0] + pts[i + 1][0]) / 2;
+    const yc = (pts[i][1] + pts[i + 1][1]) / 2;
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], xc, yc);
+  }
+  ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
+  ctx.lineTo(pts[n - 1][0], baseY);
+  ctx.closePath();
+  ctx.fillStyle = alpha >= 0.999 ? `rgb(${color})` : `rgba(${color}, ${alpha})`;
+  ctx.fill();
+}
+function drawPlaySpectrumIdle() {
+  if (!spectrumSettingEnabled()) return;
+  const pv = $('playView');
+  if (!pv || pv.classList.contains('hidden')) return;
+  if (state.coverFlow && state.coverFlow.open) return;
+  if (!ensureSpectrumCanvas()) return;
+  const sp = spectrumState, ctx = sp.ctx2d, cw = sp.w, ch = sp.h;
+  ctx.clearRect(0, 0, cw, ch);
+  const color = spectrumThemeRgb();
+  ctx.fillStyle = `rgba(${color}, .22)`;
+  ctx.fillRect(2, ch - 3, cw - 4, 1);
+  if (sp.curL) sp.curL.fill(0);
+  if (sp.curR) sp.curR.fill(0);
+}
+function updatePlaySpectrum() {
+  if (!spectrumSettingEnabled()) return;
+  const wrap = $('playSpectrumWrap'), pv = $('playView');
+  if (!wrap || wrap.classList.contains('hidden') || !pv || pv.classList.contains('hidden')) return;
+  if (state.coverFlow && state.coverFlow.open) return;
+  if (!ensureSpectrumCanvas()) return;
+  const sp = spectrumState, ctx = sp.ctx2d, cw = sp.w, ch = sp.h;
+  const a = audioEl();
+  if (!a.src || a.paused || a.ended) { drawPlaySpectrumIdle(); return; }
+  if (!sp.sourceNode) ensureSpectrumAudioGraph();
+  if (!sp.analyserL || !sp.analyserR || !sp.curL || !sp.freqL || !sp.freqR) {
+    // AudioContext may still be resuming; keep a clean baseline in the meantime.
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = `rgba(${spectrumThemeRgb()}, .2)`;
+    ctx.fillRect(2, ch - 3, cw - 4, 1);
+    return;
+  }
+  try {
+    sp.analyserL.getFloatFrequencyData(sp.freqL);
+    sp.analyserR.getFloatFrequencyData(sp.freqR);
+  } catch (_) { drawPlaySpectrumIdle(); return; }
+  const bands = sp.bands;
+  const binCount = sp.analyserL.frequencyBinCount;
+  const binHz = (sp.ctx.sampleRate / 2) / binCount;
+  const fMin = 35, fMax = Math.min(14000, sp.ctx.sampleRate * 0.45);
+  const logSpan = Math.log(fMax / fMin);
+  const curL = sp.curL, curR = sp.curR;
+  const fl = sp.freqL, fr = sp.freqR;
+  for (let i = 0; i < bands; i++) {
+    const f0 = fMin * Math.exp(logSpan * (i / bands));
+    const f1 = fMin * Math.exp(logSpan * ((i + 1) / bands));
+    const b0 = Math.max(1, Math.min(binCount - 1, Math.floor(f0 / binHz)));
+    const b1 = Math.max(b0 + 1, Math.min(binCount, Math.ceil(f1 / binHz)));
+    let maxL = -120, maxR = -120;
+    for (let b = b0; b < b1; b++) {
+      const vL = fl[b], vR = fr[b];
+      if (vL > maxL) maxL = vL;
+      if (vR > maxR) maxR = vR;
+    }
+    if (i === 0 || i === bands - 1) {
+      curL[i] = 0;
+      curR[i] = 0;
+      continue;
+    }
+    // Smoothly taper both ends to exactly zero so the wave settles onto the
+    // baseline instead of being cut off at the canvas edges.
+    const taper = Math.pow(Math.sin(Math.PI * i / (bands - 1)), 0.72);
+    const normL = Math.max(0, Math.min(1, (maxL + 88) / 68));
+    const normR = Math.max(0, Math.min(1, (maxR + 88) / 68));
+    const tL = Math.pow(normL, 0.75) * taper;
+    const tR = Math.pow(normR, 0.75) * taper;
+    curL[i] += (tL - curL[i]) * (tL > curL[i] ? 0.50 : 0.12);
+    curR[i] += (tR - curR[i]) * (tR > curR[i] ? 0.50 : 0.12);
+  }
+  const color = spectrumThemeRgb();
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.fillStyle = `rgba(${color}, .18)`;
+  ctx.fillRect(2, ch - 3, cw - 4, 1);
+  // Right channel drawn behind at a slightly lower opacity (with a small
+  // visual lift so its contour stays visible around the left channel even
+  // when the two stereo curves are close); left channel drawn in front at
+  // 100% opacity as the solid primary wave.
+  fillSpectrumArea(ctx, curR, cw, ch, color, SPECTRUM_RIGHT_OPACITY, SPECTRUM_RIGHT_SCALE);
+  fillSpectrumArea(ctx, curL, cw, ch, color, 1, 1);
 }
 function seekToTime(t) {
   const a = audioEl();
@@ -2329,6 +2946,7 @@ function seekToTime(t) {
   a.currentTime = Math.max(0, Math.min(a.duration, Number(t) || 0));
   updateProgressUI(a);
   syncPlayLyrics();
+  syncCoverFlowLyric();
   pushSmtc(true);
 }
 function seekAudioBy(delta) {
@@ -2340,6 +2958,7 @@ function seekAudioBy(delta) {
   try { a.currentTime = target; } catch (_) { return; }
   updateProgressUI(a);
   syncPlayLyrics();
+  syncCoverFlowLyric();
   pushSmtc(true);
 }
 // Player-view keyboard shortcuts: L / Z toggle favorite, Space toggles
@@ -2400,6 +3019,7 @@ const PLAY_URL_TIMEOUT_MS = 10000;
 async function playCurrent(keepTime = false) {
   const s = state.player.queue[state.player.index];
   if (!s) return;
+  warmSpectrumAudio();
   state.player.current = s;
   const reqId = ++state.player.playReqId;
   const a = audioEl();
@@ -2454,6 +3074,7 @@ async function playCurrent(keepTime = false) {
     if (reqId !== state.player.playReqId) return;
     a.onloadedmetadata = () => {
       if (reqId !== state.player.playReqId) return;
+      ensureSpectrumAudioGraph();
       if (keepTime && resumeAt > 0) {
         try {
           const d = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
@@ -2485,7 +3106,7 @@ async function playCurrent(keepTime = false) {
   }
 }
 
-function togglePlay() { const a = audioEl(); if (!a.src) { if (state.player.queue.length) playCurrent(false); return; } if (a.paused) a.play().catch(() => {}); else a.pause(); }
+function togglePlay() { const a = audioEl(); if (!a.src) { if (state.player.queue.length) playCurrent(false); return; } warmSpectrumAudio(); if (a.paused) a.play().catch(() => {}); else a.pause(); }
 function currentQueueIndex() {
   const len = state.player.queue.length;
   const idx = Number(state.player.index);
@@ -2581,6 +3202,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     $('viewSub').textContent = s0;
   }
   initMorphIcons(document);
+  applyLyricZoom(loadLyricZoom());
   state.player.mode = loadPlayOrder();
   updatePlayOrderUI(false);
   updateFavoriteUI(false);
@@ -2595,9 +3217,32 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('loginModal').addEventListener('click', (e) => { if (e.target.id === 'loginModal') closeLogin(); });
   $('confirmModal').addEventListener('click', (e) => { if (e.target.id === 'confirmModal') closeConfirm(false); });
   $('searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+  window.addEventListener('wheel', onPlayerLyricWheel, { passive: false });
+  const bindLibraryScroll = (id, key) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('scroll', () => {
+      if (state.view !== 'library') return;
+      const p = state.libraryPlatform === 'qq' ? 'qq' : 'ne';
+      const slot = state.libraryScroll[p];
+      if (slot) slot[key] = el.scrollTop;
+    }, { passive: true });
+  };
+  bindLibraryScroll('likedList', 'liked');
+  bindLibraryScroll('playlistCards', 'playlists');
 
   const bindPlatform = (id, key, onChange) => {
     document.querySelectorAll(`#${id} .tab`).forEach(b => b.addEventListener('click', () => {
+      if (key === 'libraryPlatform' && state.view === 'library') {
+        // Persist the outgoing platform's exact scroll positions before switching.
+        const oldP = state.libraryPlatform === 'qq' ? 'qq' : 'ne';
+        const slot = state.libraryScroll[oldP];
+        const likedEl = $('likedList'), cards = $('playlistCards');
+        if (slot) {
+          if (likedEl) slot.liked = likedEl.scrollTop;
+          if (cards) slot.playlists = cards.scrollTop;
+        }
+      }
       document.querySelectorAll(`#${id} .tab`).forEach(x => x.classList.toggle('active', x === b));
       state[key] = b.dataset.platform;
       if (onChange) onChange();
@@ -2614,21 +3259,41 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('resize', () => {
     syncPlayerH();
     fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
-    if (state.coverFlow && state.coverFlow.open) layoutCoverFlow();
+    if (state.coverFlow && state.coverFlow.open) { layoutCoverFlow(); syncCoverFlowLyric(true); }
+    if (!$('playView').classList.contains('hidden')) {
+      if (!audioEl().paused && !(state.coverFlow && state.coverFlow.open)) updatePlaySpectrum();
+      else if (audioEl().paused) drawPlaySpectrumIdle();
+    }
   });
 
   const a = audioEl();
+  a.crossOrigin = 'anonymous';
+  const pvEl = $('playView');
+  if (pvEl) ['pointermove', 'pointerdown', 'wheel', 'touchmove'].forEach(type => pvEl.addEventListener(type, onPlayerPointerActivity, { passive: true }));
+  const resumeSpectrumOnGesture = () => {
+    const sp = spectrumState;
+    if (!sp.ctx) return;
+    if (sp.ctx.state === 'suspended') {
+      const p = sp.ctx.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+  };
+  ['pointerdown', 'keydown', 'touchstart'].forEach(type => document.addEventListener(type, resumeSpectrumOnGesture, { capture: true, passive: true }));
   a.addEventListener('timeupdate', () => {
-    updateProgressUI(a);
-    syncPlayLyrics();
+    const cfOpen = state.coverFlow && state.coverFlow.open;
+    if (!playerLoopStarted && !cfOpen) {
+      updateProgressUI(a);
+      syncPlayLyrics();
+    }
+    if (cfOpen && !cfLyricLoopStarted) syncCoverFlowLyric();
     pushSmtc(false);
   });
-  a.addEventListener('play', () => { updatePlayIcons(); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
-  a.addEventListener('pause', () => { updatePlayIcons(); pushSmtc(true); });
+  a.addEventListener('play', () => { updatePlayIcons(); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); ensureSpectrumAudioGraph(); updatePlaySpectrum(); startPlayerLoop(); pushSmtc(true); });
+  a.addEventListener('pause', () => { updatePlayIcons(); syncCoverFlowLyric(); drawPlaySpectrumIdle(); pushSmtc(true); });
   a.addEventListener('ended', () => { nextSong(true); });
-  a.addEventListener('loadedmetadata', () => { syncPlayView(false); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
+  a.addEventListener('loadedmetadata', () => { syncPlayView(false); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); });
   a.addEventListener('durationchange', () => { updateProgressUI(a); pushSmtc(true); });
-  a.addEventListener('seeking', () => { updateProgressUI(a); syncPlayLyrics(); });
+  a.addEventListener('seeking', () => { updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); });
   a.addEventListener('error', () => {
     if (!a.src) return;
     // A resolved URL can still fail at the CDN/decoder.  Stop and clear it so
@@ -2643,8 +3308,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     pushSmtc(true);
     toast(tr('播放失败：{err}', { err: tr('音频加载失败') }), 'err');
   });
-  a.addEventListener('seeked', () => { updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
-  const seekByPct = (v) => { const d = a.duration || 0; if (!d) return; a.currentTime = d * (Number(v) / 100); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); };
+  a.addEventListener('seeked', () => { updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); });
+  const seekByPct = (v) => { const d = a.duration || 0; if (!d) return; a.currentTime = d * (Number(v) / 100); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); };
   $('progressBar').addEventListener('input', (e) => seekByPct(e.target.value));
   $('playProgress').addEventListener('input', (e) => seekByPct(e.target.value));
   $('playerQuality').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
@@ -2658,6 +3323,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (e.key === 'Escape' && !$('closeWarnModal').classList.contains('hidden')) { cancelCloseWarning(); return; }
     if (e.key === 'Escape' && state.coverFlow && state.coverFlow.open) { closeCoverFlow(); return; }
     if (e.key === 'Escape' && !$('playView').classList.contains('hidden')) { closePlayerView(); return; }
+    if (handleLyricZoomKey(e)) return;
     handlePlayerShortcut(e);
   });
   const cfStage = $('coverFlowStage');
@@ -2695,6 +3361,7 @@ window.addEventListener('DOMContentLoaded', async () => {
           a.currentTime = Math.max(0, Math.min(d, Number(p.position) || 0));
           updateProgressUI(a);
           syncPlayLyrics();
+          syncCoverFlowLyric();
           pushSmtc(true);
         }
       }
@@ -2718,5 +3385,6 @@ window.addEventListener('DOMContentLoaded', async () => {
   prefetchLibraries();
   await loadHomeContent(false);
   renderSettings();
+  applySpectrumSetting();
   syncPlayerH();
 });

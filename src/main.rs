@@ -592,6 +592,8 @@ struct Settings {
     netease_last_valid_dir: String,
     qq_last_valid_dir: String,
     language: String,
+    coverflow_lyrics: String,
+    spectrum_enabled: bool,
 }
 
 fn default_naming() -> String { "{title} - {artist}".into() }
@@ -614,6 +616,8 @@ impl Default for Settings {
             netease_last_valid_dir: String::new(),
             qq_last_valid_dir: String::new(),
             language: "zh".into(),
+            coverflow_lyrics: "auto".into(),
+            spectrum_enabled: true,
         }
     }
 }
@@ -639,6 +643,7 @@ fn load_settings() -> Settings {
     if same_dir(&s.qq_dir, &old_qq) { s.qq_dir = new_qq.clone(); changed = true; }
     if same_dir(&s.netease_last_valid_dir, &old_ne) { s.netease_last_valid_dir = new_ne; changed = true; }
     if same_dir(&s.qq_last_valid_dir, &old_qq) { s.qq_last_valid_dir = new_qq; changed = true; }
+    if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
     if changed { let _ = persist_settings(&s); }
     s
 }
@@ -668,6 +673,7 @@ fn save_settings(mut settings: Settings) -> Result<Settings, String> {
     if settings.netease_naming.trim().is_empty() { settings.netease_naming = default_naming(); }
     if settings.qq_naming.trim().is_empty() { settings.qq_naming = default_naming(); }
     if settings.language != "en" { settings.language = "zh".into(); }
+    if !matches!(settings.coverflow_lyrics.as_str(), "auto" | "on" | "off") { settings.coverflow_lyrics = "auto".into(); }
     // The UI does not edit last-valid paths; preserve them across saves.
     if settings.netease_last_valid_dir.trim().is_empty() { settings.netease_last_valid_dir = existing.netease_last_valid_dir; }
     if settings.qq_last_valid_dir.trim().is_empty() { settings.qq_last_valid_dir = existing.qq_last_valid_dir; }
@@ -1888,11 +1894,30 @@ fn selftest() {
     });
 }
 
+/// Ask WebView2/Chromium to composite on the high-performance (discrete) GPU
+/// whenever one is available, falling back to the integrated GPU otherwise.
+/// GPU rasterization is enabled so transforms/opacity animations stay on the
+/// compositor instead of repainting on the CPU.  Any externally supplied
+/// WebView2 arguments (for example debugging flags) are preserved.
+fn configure_webview_gpu() {
+    const GPU_FLAGS: [&str; 2] = ["--force_high_performance_gpu", "--enable-gpu-rasterization"];
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let mut args = existing.trim().to_string();
+    for flag in GPU_FLAGS {
+        if !args.split_whitespace().any(|a| a == flag) {
+            if !args.is_empty() { args.push(' '); }
+            args.push_str(flag);
+        }
+    }
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+}
+
 fn main() {
     if std::env::var("MUSIC_HUB_SELFTEST").ok().as_deref() == Some("1") {
         selftest();
         return;
     }
+    configure_webview_gpu();
     register_app_identity();
     if let Err(e) = ensure_start_menu_shortcut() {
         eprintln!("MusicHub Start Menu shortcut failed: {e}");

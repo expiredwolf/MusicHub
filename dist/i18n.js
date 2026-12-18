@@ -113,6 +113,10 @@
     // Settings
     '显示语言': 'Display language',
     '界面显示语言，切换后立即生效': 'Applies immediately and is saved automatically.',
+    'Cover Flow 歌词显示': 'Cover Flow lyrics',
+    '窗口足够大时在歌曲信息下方显示当前一行歌词；开启 / 关闭可强制切换。': 'Shows the current lyric line below the song info when the window is large enough; On / Off force it.',
+    '实时频谱显示': 'Realtime spectrum',
+    '在播放界面底部显示实时频谱（左声道不透明度 100%，右声道略低）。': 'Shows the live spectrum at the bottom of the player (left channel 100% opacity, right channel slightly lower).',
     '下载最高音质、元数据、歌词与目录': 'Quality, metadata, lyrics and folder',
     '下载最高音质': 'Maximum download quality',
     '按最高标准拉取；歌曲没有该音质时会自动逐级降级重试。': 'Tries this quality first and automatically steps down when it is unavailable.',
