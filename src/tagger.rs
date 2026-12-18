@@ -19,6 +19,14 @@ fn is_vorbis(ext: &str) -> bool {
     matches!(ext, "flac" | "ogg" | "opus")
 }
 
+/// Verify that a downloaded file is a readable audio container before it is
+/// published as a finished download (and before metadata is written).
+pub fn validate_audio(path: &Path) -> Result<(), String> {
+    lofty::read_from_path(path)
+        .map(|_| ())
+        .map_err(|e| format!("音频文件校验失败: {e}"))
+}
+
 pub fn write_metadata(
     path: &Path,
     meta: &SongMeta,
@@ -71,9 +79,10 @@ pub fn write_metadata(
     tag.remove_picture_type(PictureType::CoverFront);
     if let Some(bytes) = cover {
         if !bytes.is_empty() {
+            let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) { MimeType::Png } else { MimeType::Jpeg };
             let pic = Picture::unchecked(bytes.to_vec())
                 .pic_type(PictureType::CoverFront)
-                .mime_type(MimeType::Jpeg)
+                .mime_type(mime)
                 .description("Cover")
                 .build();
             tag.push_picture(pic);

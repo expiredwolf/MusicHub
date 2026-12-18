@@ -10,7 +10,7 @@ mod tagger;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use futures_util::StreamExt;
@@ -676,6 +676,7 @@ fn save_settings(mut settings: Settings) -> Result<Settings, String> {
 }
 
 static ACTIVE_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+static FORCE_CLOSE: AtomicBool = AtomicBool::new(false);
 static POWER_TX: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> = std::sync::OnceLock::new();
 
 /// `SetThreadExecutionState` is thread-affine, while async download futures may
@@ -761,6 +762,22 @@ fn begin_download_hold(app: AppHandle, state: State<'_, AppState>) -> Value {
 fn end_download_hold(state: State<'_, AppState>) -> Value {
     *state.download_hold.lock().unwrap() = None;
     json!({"ok": true})
+}
+
+/// Confirmed close while downloads are active: exit immediately without
+/// another close-request prompt.
+#[tauri::command]
+fn force_close_app(app: AppHandle) {
+    FORCE_CLOSE.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+#[tauri::command]
+fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
+    let win = app.get_webview_window("main").ok_or_else(|| "未找到主窗口".to_string())?;
+    let next = !win.is_fullscreen().map_err(|e| e.to_string())?;
+    win.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
 }
 
 fn sanitize(name: &str) -> String {
@@ -983,6 +1000,34 @@ async fn resolve_song(state: State<'_, AppState>, input: String) -> Result<Value
 
 // ==================== Download ====================
 
+/// Fetch and validate a cover image before embedding it into an audio file.
+async fn fetch_cover_bytes(client: &reqwest::Client, url: &str, referer: Option<&str>) -> Result<Vec<u8>, String> {
+    let url = url.trim();
+    if url.is_empty() { return Err("缺少封面地址".into()); }
+    let mut builder = client.get(url).header("User-Agent", "Mozilla/5.0");
+    if let Some(r) = referer { builder = builder.header("Referer", r); }
+    let resp = builder.send().await.map_err(|e| format!("封面获取失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("封面获取失败: HTTP {}", resp.status()));
+    }
+    if resp.content_length().unwrap_or(0) > 10 * 1024 * 1024 {
+        return Err("封面文件过大".into());
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取封面失败: {e}"))?;
+    let valid = bytes.len() >= 4 && bytes.len() <= 10 * 1024 * 1024 && (
+        bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+            || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+            || bytes.starts_with(b"GIF8")
+            || (bytes.starts_with(b"RIFF") && bytes.get(8..12).map(|s| s == b"WEBP").unwrap_or(false))
+    );
+    if !valid { return Err("封面内容不是有效图片".into()); }
+    Ok(bytes.to_vec())
+}
+
+fn lofty_supported_ext(ext: &str) -> bool {
+    matches!(ext, "flac" | "mp3" | "m4a" | "mp4" | "ogg" | "opus" | "wav")
+}
+
 #[tauri::command]
 async fn download_song(
     app: AppHandle,
@@ -1037,7 +1082,10 @@ async fn download_song(
     if !resp.status().is_success() {
         return Err(format!("下载失败: HTTP {}", resp.status()));
     }
-    let total = resp.content_length().unwrap_or(url_info["size"].as_u64().unwrap_or(0));
+    let api_size = url_info["size"].as_u64().filter(|v| *v > 0);
+    let http_size = resp.content_length().filter(|v| *v > 0);
+    let total = http_size.or(api_size).unwrap_or(0);
+    let expected_size = http_size.or(api_size);
     if let Err(e) = check_disk_space(&dir, total) {
         let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "error": e}));
         return Err(e);
@@ -1080,15 +1128,37 @@ async fn download_song(
         let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "received": received, "total": total, "percent": if total > 0 { 100 } else { 0 }}));
     }
     drop(file);
+    if received == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err("下载失败：未收到音频数据".into());
+    }
+    if let Some(exp) = expected_size {
+        if received != exp {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
+        }
+    }
     std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    if lofty_supported_ext(ext) {
+        if let Err(e) = tagger::validate_audio(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    }
 
+    let mut notes: Vec<String> = Vec::new();
     let want_lyrics = want_sidecar || want_embed;
     let mut lyric_text = String::new();
     if want_lyrics {
-        if let Ok((orig, trans)) = netease::lyric(&state.client, song_id, &cookie).await {
-            if !orig.trim().is_empty() {
-                lyric_text = merge_bilingual(&orig, &trans);
+        match netease::lyric(&state.client, song_id, &cookie).await {
+            Ok((orig, trans)) => {
+                if !orig.trim().is_empty() {
+                    lyric_text = merge_bilingual(&orig, &trans);
+                } else {
+                    notes.push("未找到歌词".into());
+                }
             }
+            Err(e) => notes.push(format!("歌词获取失败: {e}")),
         }
     }
     let lrc_path = path.with_extension("lrc");
@@ -1096,13 +1166,17 @@ async fn download_song(
         std::fs::write(&lrc_path, &lyric_text).map_err(|e| e.to_string())?;
     }
 
-    let mut tag_warning = String::new();
     let embed_text = if want_embed && !lyric_text.is_empty() { Some(lyric_text.as_str()) } else { None };
     if write_metadata || embed_text.is_some() {
-        let cover: Option<Vec<u8>> = if write_metadata && !pic_url.is_empty() {
-            match state.client.get(&pic_url).header("User-Agent", "Mozilla/5.0").send().await {
-                Ok(r) => r.bytes().await.ok().map(|b| b.to_vec()),
-                Err(_) => None,
+        let cover: Option<Vec<u8>> = if write_metadata {
+            if pic_url.trim().is_empty() {
+                notes.push("缺少封面地址".into());
+                None
+            } else {
+                match fetch_cover_bytes(&state.client, &pic_url, Some("https://music.163.com/")).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => { notes.push(e); None }
+                }
             }
         } else { None };
         let meta = tagger::SongMeta {
@@ -1110,12 +1184,12 @@ async fn download_song(
             year, track, disc: None,
         };
         if let Err(e) = tagger::write_metadata(&path, &meta, cover.as_deref(), embed_text) {
-            tag_warning = e;
+            notes.push(e);
         }
     }
     let mut warnings: Vec<String> = Vec::new();
     if let Some(w) = dir_warning { warnings.push(w); }
-    if !tag_warning.is_empty() { warnings.push(tag_warning); }
+    warnings.extend(notes);
     let warning = warnings.join("；");
     Ok(json!({
         "path": path.to_string_lossy(),
@@ -1147,7 +1221,10 @@ async fn play_url(
         let cred = qq_of(&state)?;
         let requested = quality.unwrap_or(settings.qq_quality);
         let mm = media_mid.unwrap_or_default();
-        let info = qqmusic::song_url_info(&state.client, &cred, &key, &mm, &requested, true).await?;
+        let info = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            qqmusic::song_url_info(&state.client, &cred, &key, &mm, &requested, true),
+        ).await.map_err(|_| "获取音质超时，请稍后重试".to_string())??;
         let actual = info["quality"].as_str().unwrap_or("").to_string();
         Ok(json!({
             "url": info["url"],
@@ -1159,7 +1236,10 @@ async fn play_url(
     } else {
         let id: i64 = key.parse().map_err(|_| "无效歌曲 ID".to_string())?;
         let requested = quality.unwrap_or(settings.netease_quality);
-        let info = netease::song_url_with_fallback(&state.client, id, &requested, &cookie_of(&state)).await?;
+        let info = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            netease::song_url_with_fallback(&state.client, id, &requested, &cookie_of(&state)),
+        ).await.map_err(|_| "获取音质超时，请稍后重试".to_string())??;
         let url = info["url"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()).ok_or_else(|| "无可用播放链接".to_string())?;
         let actual = info["level"].as_str().filter(|s| !s.is_empty()).unwrap_or(&requested).to_string();
         let sr = info["sr"].as_u64().unwrap_or(0) as u32;
@@ -1379,15 +1459,19 @@ async fn qq_download(
     let cred = qq_of(&state)?;
     let raw = qqmusic::detail(&state.client, &cred, &mid).await?;
     let media_mid = raw["file"]["media_mid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&mid).to_string();
-    let info = qqmusic::song_url_info(&state.client, &cred, &mid, &media_mid, &requested_quality, false).await?;
+    // Resolve the link through the same fixed vkey path as playback and
+    // verify the CDN really serves audio before downloading the whole file.
+    let info = qqmusic::song_url_info_verified(&state.client, &cred, &mid, &media_mid, &requested_quality, false).await?;
     let url = info["url"].as_str().unwrap_or("").to_string();
     if url.is_empty() { return Err("无可用直链".into()); }
     let actual_quality = info["quality"].as_str().unwrap_or(&requested_quality).to_string();
     let ext = info["ext"].as_str().unwrap_or_else(|| qqmusic::quality_ext(&actual_quality));
-    let title = raw["name"].as_str().unwrap_or("未知歌曲");
+    let title = raw["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("未知歌曲");
     let artist = raw["singer"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default();
-    let album = raw["album"]["name"].as_str().unwrap_or("");
-    let album_mid = raw["album"]["mid"].as_str().unwrap_or("");
+    let album = raw["album"]["name"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| raw["album"]["title"].as_str()).unwrap_or("");
+    let cover_url = qqmusic::cover_url(&raw, 500);
+    let expected_size = qqmusic::expected_size(&raw, &actual_quality);
     let base = format_song_name(&settings.qq_naming, title, &artist);
     let (dir, dir_warning) = resolve_download_dir(&mut settings, true);
     let dir_fallback = dir_warning.is_some();
@@ -1401,7 +1485,19 @@ async fn qq_download(
     let part = path.with_extension(format!("{}.part", ext));
     let resp = netease::send_retry(state.client.get(&url).header("User-Agent", "Mozilla/5.0").header("Referer", "https://y.qq.com/"), "下载请求失败").await?;
     if !resp.status().is_success() { return Err(format!("下载失败: HTTP {}", resp.status())); }
-    let total = resp.content_length().unwrap_or(0);
+    if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
+        let ct_l = ct.to_ascii_lowercase();
+        if ct_l.starts_with("text/") || ct_l.contains("json") || ct_l.contains("html") {
+            return Err(format!("下载失败：链接返回非音频内容（{ct}）"));
+        }
+    }
+    let http_size = resp.content_length().filter(|v| *v > 0);
+    if let (Some(exp), Some(got)) = (expected_size, http_size) {
+        if exp != got {
+            return Err(format!("音频文件大小与歌曲信息不一致（期望 {} 字节，实际 {} 字节）", exp, got));
+        }
+    }
+    let total = http_size.or(expected_size).unwrap_or(0);
     if let Err(e) = check_disk_space(&dir, total) {
         let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "error": e}));
         return Err(e);
@@ -1444,14 +1540,34 @@ async fn qq_download(
         let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "received": received, "total": total, "percent": if total > 0 { 100 } else { 0 }}));
     }
     drop(file);
+    if received == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err("下载失败：未收到音频数据".into());
+    }
+    let expected_total = expected_size.or(http_size);
+    if let Some(exp) = expected_total {
+        if received != exp {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
+        }
+    }
     std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-    let mut warning = String::new();
+    if lofty_supported_ext(ext) {
+        if let Err(e) = tagger::validate_audio(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    }
+    let mut notes: Vec<String> = Vec::new();
     let want_lyrics = want_sidecar || want_embed;
     let mut lyric_text = String::new();
     if want_lyrics {
         match qqmusic::lyric(&state.client, &cred, &mid).await {
-            Ok((orig, trans)) => { if !orig.trim().is_empty() { lyric_text = merge_bilingual(&orig, &trans); } }
-            Err(e) => { warning = format!("歌词获取失败: {e}"); }
+            Ok((orig, trans)) => {
+                if !orig.trim().is_empty() { lyric_text = merge_bilingual(&orig, &trans); }
+                else { notes.push("未找到歌词".into()); }
+            }
+            Err(e) => notes.push(format!("歌词获取失败: {e}")),
         }
     }
     let lrc_path = path.with_extension("lrc");
@@ -1460,22 +1576,30 @@ async fn qq_download(
     }
     let embed_text = if want_embed && !lyric_text.is_empty() { Some(lyric_text.as_str()) } else { None };
     if write_metadata || embed_text.is_some() {
-        let cover = if write_metadata && !album_mid.is_empty() {
-            let u = format!("https://y.qq.com/music/photo_new/T002R500x500M000{album_mid}.jpg");
-            match state.client.get(&u).header("User-Agent", "Mozilla/5.0").send().await {
-                Ok(r) => r.bytes().await.ok().map(|b| b.to_vec()),
-                Err(_) => None,
+        let cover = if write_metadata {
+            if cover_url.is_empty() {
+                notes.push("缺少封面地址".into());
+                None
+            } else {
+                match fetch_cover_bytes(&state.client, &cover_url, Some("https://y.qq.com/")).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => { notes.push(e); None }
+                }
             }
         } else { None };
-        let year = raw["time_public"].as_str().and_then(|s| s.get(0..4)).and_then(|s| s.parse::<u32>().ok());
-        let meta = tagger::SongMeta { title: title.into(), artist: artist.clone(), album: album.into(), year, track: None, disc: None };
+        let year = raw["time_public"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| raw["album"]["time_public"].as_str())
+            .and_then(|s| s.get(0..4)).and_then(|s| s.parse::<u32>().ok());
+        let track = raw["index_album"].as_u64().filter(|v| *v > 0).map(|v| v as u32);
+        let disc = raw["index_cd"].as_u64().filter(|v| *v > 0).map(|v| v as u32);
+        let meta = tagger::SongMeta { title: title.into(), artist: artist.clone(), album: album.into(), year, track, disc };
         if let Err(e) = tagger::write_metadata(&path, &meta, cover.as_deref(), embed_text) {
-            warning = e;
+            notes.push(e);
         }
     }
     let mut warnings: Vec<String> = Vec::new();
     if let Some(w) = dir_warning { warnings.push(w); }
-    if !warning.is_empty() { warnings.push(warning); }
+    warnings.extend(notes);
     let warning = warnings.join("；");
     Ok(json!({
         "path": path.to_string_lossy(),
@@ -1765,11 +1889,20 @@ fn main() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let active = ACTIVE_DOWNLOADS.load(Ordering::SeqCst);
+                if active > 0 && !FORCE_CLOSE.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.emit("close-blocked", json!({"active": active}));
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             session_status, start_login, poll_login, logout,
             get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song,
             download_song, get_settings, get_default_dirs, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
-            begin_download_hold, end_download_hold, smtc_update, app_version,
+            begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
             qq_login_start, qq_login_poll
         ])

@@ -88,6 +88,8 @@ button { cursor: pointer; }
 .btn-primary { background: linear-gradient(120deg, #826fff, #6957f5); color: #fff; box-shadow: 0 8px 24px rgba(108,88,255,.35); }
 .btn-primary:hover { box-shadow: 0 10px 30px rgba(108,88,255,.5); background: linear-gradient(120deg, #8f7fff, #7462ff); }
 .btn-ghost { background: rgba(255,255,255,.06); border-color: var(--border); }
+.btn-danger { background: #e5484d; color: #fff; border-color: transparent; box-shadow: 0 8px 22px rgba(229,72,77,.28); }
+.btn-danger:hover { background: #f2565b; box-shadow: 0 10px 26px rgba(229,72,77,.38); }
 .btn-sm { padding: 7px 13px; border-radius: 11px; font-size: 12px; }
 
 /* Hero */
@@ -281,6 +283,13 @@ button { cursor: pointer; }
 .confirm-modal h2 { margin-bottom: 10px; }
 .confirm-modal p { font-size: 14px; line-height: 1.7; margin: 0; color: #d7dbee; white-space: normal; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.warn-modal h2 { color: var(--warn); }
+.error-summary-modal { width: min(540px, 92vw); }
+.error-summary-list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; max-height: 260px; overflow-y: auto; padding-right: 4px; }
+.error-summary-item { padding: 10px 12px; border-radius: 12px; background: rgba(229,72,77,.09); border: 1px solid rgba(229,72,77,.25); user-select: text; -webkit-user-select: text; }
+.error-summary-name { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 4px; word-break: break-word; }
+.error-summary-msg { font-size: 12px; line-height: 1.55; color: #f3b5b8; word-break: break-word; white-space: pre-wrap; }
+.error-summary-list:empty { display: none; }
 .task-sub { white-space: normal; line-height: 1.55; word-break: break-all; }
 .task.error { border-color: rgba(255,107,138,.35); }
 .task.done { border-color: rgba(94,224,192,.22); }
@@ -524,6 +533,8 @@ body { color-scheme: dark; }
 .btn-primary { background: #f0f0f2; color: #111113; box-shadow: none; }
 .btn-primary:hover { background: #fff; box-shadow: none; }
 .btn-ghost { background: rgba(255,255,255,.045); border-color: rgba(255,255,255,.1); }
+.btn-danger { background: #e5484d; color: #fff; border-color: transparent; box-shadow: none; }
+.btn-danger:hover { background: #f2565b; box-shadow: none; }
 .pill { color: #e7e7ea; background: rgba(255,255,255,.06); border-color: rgba(255,255,255,.12); }
 .hero { background: #141416; box-shadow: none; border-color: rgba(255,255,255,.08); }
 .disc { background: #1c1c1f; border-color: rgba(255,255,255,.12); box-shadow: none; }
@@ -536,6 +547,16 @@ body { color-scheme: dark; }
 .icon-btn.play { background: #f0f0f2; color: #111113; box-shadow: none; font-weight: 700; }
 input[type=range] { accent-color: #e6e6e9; }
 .account-avatar { border-color: rgba(255,255,255,.18); box-shadow: none; }
+/* QQ Music account avatar: real profile photo with a fallback "Q" monogram. */
+.account-avatar.qq-avatar {
+  position: relative; display: grid; place-items: center; overflow: hidden;
+  color: #f1f1f3; font-size: 30px; font-weight: 600;
+}
+.qq-avatar-fallback { position: relative; z-index: 0; line-height: 1; }
+.qq-avatar-img { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: cover; display: block; border-radius: inherit; }
+/* List cover placeholders before the visible-area loader sets src. */
+img.lazy-cover { background-color: #1f1f23; }
+img.lazy-cover:not([src]) { color: transparent; }
 .badge, .badge.green { color: #d7d7dc; border-color: rgba(255,255,255,.14); background: rgba(255,255,255,.06); }
 .toast { background: #1b1b1e; }
 .modal { background: #18181b; }

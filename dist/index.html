@@ -35,7 +35,7 @@
         <div class="mini-name" id="sidebarName">未登录</div>
         <button class="btn btn-primary btn-sm" id="sidebarLoginBtn">扫码登录</button>
       </div>
-      <div class="version" id="appVersion">v1.0.04 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.11 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -235,7 +235,7 @@
       <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
       <div class="login-status" id="settingsStatus"></div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.04</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.11</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -274,6 +274,28 @@
       <div class="qr-wrap"><img id="qr-wechat" alt="微信二维码" data-i18n-alt="微信二维码"><div class="qr-loading" id="qr-loading-wechat" data-i18n="加载中…">加载中…</div></div>
       <div class="login-status" id="status-wechat" data-i18n="等待生成二维码…">等待生成二维码…</div>
       <button class="btn btn-ghost btn-sm" onclick="startQrLogin('wechat')" data-i18n="刷新二维码">刷新二维码</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="closeWarnModal">
+  <div class="modal confirm-modal warn-modal">
+    <h2 data-i18n="有下载任务正在进行">有下载任务正在进行</h2>
+    <p class="muted" id="closeWarnText"></p>
+    <div class="confirm-actions">
+      <button class="btn btn-ghost" onclick="cancelCloseWarning()" data-i18n="继续下载">继续下载</button>
+      <button class="btn btn-danger" id="closeWarnConfirm" onclick="confirmCloseApp()" data-i18n="确认关闭">确认关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="errorSummaryModal">
+  <div class="modal confirm-modal error-summary-modal">
+    <h2 id="errorSummaryTitle" data-i18n="下载失败汇总">下载失败汇总</h2>
+    <p class="muted" id="errorSummaryText"></p>
+    <div class="error-summary-list" id="errorSummaryList"></div>
+    <div class="confirm-actions">
+      <button class="btn btn-primary" onclick="closeErrorSummary()" data-i18n="确定">确定</button>
     </div>
   </div>
 </div>

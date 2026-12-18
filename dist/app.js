@@ -65,6 +65,53 @@ function closeConfirm(ok) {
   if (r) r(!!ok);
 }
 
+function closeErrorSummary() {
+  const m = $('errorSummaryModal');
+  if (m) m.classList.add('hidden');
+}
+function showDownloadErrorSummary(title, summary, failures) {
+  if (!failures || !failures.length) return;
+  $('errorSummaryTitle').textContent = title || tr('下载失败汇总');
+  $('errorSummaryText').textContent = summary || '';
+  $('errorSummaryList').innerHTML = failures.map(f => {
+    const who = `${f.name || tr('未知歌曲')}${f.artist ? ' — ' + f.artist : ''}`;
+    return `<div class="error-summary-item"><div class="error-summary-name">${esc(who)}</div><div class="error-summary-msg">${esc(f.error || tr('下载失败'))}</div></div>`;
+  }).join('');
+  $('errorSummaryModal').classList.remove('hidden');
+}
+
+function openCloseWarning(active) {
+  const running = state.tasks.filter(t => t.status === 'running').length;
+  const n = running || Math.max(1, Number(active) || 1);
+  $('closeWarnText').textContent = tr('仍有 {n} 个下载任务正在进行，关闭软件将中断下载。确定要关闭吗？', { n });
+  const btn = $('closeWarnConfirm');
+  if (btn) btn.disabled = false;
+  $('closeWarnModal').classList.remove('hidden');
+}
+function cancelCloseWarning() {
+  const m = $('closeWarnModal');
+  if (m) m.classList.add('hidden');
+  const btn = $('closeWarnConfirm');
+  if (btn) btn.disabled = false;
+}
+async function confirmCloseApp() {
+  const btn = $('closeWarnConfirm');
+  if (btn) btn.disabled = true;
+  try {
+    await invoke('force_close_app');
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(String(e), 'err');
+  }
+}
+async function toggleFullscreen() {
+  try {
+    await invoke('toggle_fullscreen');
+  } catch (e) {
+    toast(tr('全屏切换失败：{err}', { err: e }), 'err');
+  }
+}
+
 function fmtDuration(sec) {
   if (!sec) return '';
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
@@ -97,7 +144,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.4');
+  const display = formatAppVersion(v || '1.0.11');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -292,20 +339,185 @@ function cyclePlayOrder() {
   updatePlayOrderUI(true);
   toast(tr('播放顺序：{mode}', { mode: tr(next.label) }));
 }
+// ==================== Cover loading / retry (visible area only) ====================
+// Backoff delays (ms) for automatic image retries. List covers are loaded and
+// retried only while their row is inside the current visible list viewport;
+// off-screen rows keep their URL in data-cover-src and are never preloaded.
+const COVER_RETRY_DELAYS = [700, 1500, 3000, 5000, 8000, 12000];
+const listCoverObservers = new WeakMap();
+const listCoverState = new WeakMap();
+
+async function fetchCoverData(url) {
+  if (!url) return '';
+  const cached = state.coverDataCache.get(url);
+  if (cached) return cached;
+  try {
+    const dataUrl = await invoke('fetch_cover', { url });
+    if (dataUrl) { cacheSet(state.coverDataCache, url, dataUrl, 40); return dataUrl; }
+  } catch (_) {}
+  return '';
+}
+
+const MINI_COVER_RETRY_LIMIT = COVER_RETRY_DELAYS.length;
+let miniCoverToken = 0;
+let miniCoverTimer = null;
+
 function setMiniCover(pic) {
   const wrap = $('playerCoverWrap'), img = $('playerCover');
   if (!wrap || !img) return;
-  if (!pic) {
-    wrap.classList.remove('has-cover');
+  const token = ++miniCoverToken;
+  if (miniCoverTimer) { clearTimeout(miniCoverTimer); miniCoverTimer = null; }
+  img.onload = null; img.onerror = null;
+  wrap.classList.remove('has-cover');
+  img.removeAttribute('src');
+  if (!pic) return;
+  const isCurrent = () => token === miniCoverToken;
+  let failures = 0;
+  const fail = () => {
+    if (!isCurrent()) return;
     img.onload = null; img.onerror = null;
+    wrap.classList.remove('has-cover');
     img.removeAttribute('src');
+    if (failures >= MINI_COVER_RETRY_LIMIT) return;
+    const delay = COVER_RETRY_DELAYS[failures];
+    failures++;
+    if (miniCoverTimer) clearTimeout(miniCoverTimer);
+    miniCoverTimer = setTimeout(() => {
+      miniCoverTimer = null;
+      if (isCurrent()) retryLoad();
+    }, delay);
+  };
+  const applySrc = (src, isProxy) => {
+    if (!isCurrent()) return;
+    img.onload = () => {
+      if (!isCurrent()) return;
+      img.onload = null; img.onerror = null;
+      wrap.classList.add('has-cover');
+    };
+    img.onerror = () => {
+      if (!isCurrent()) return;
+      if (isProxy) { try { state.coverDataCache.delete(pic); } catch (_) {} }
+      fail();
+    };
+    img.src = src;
+    if (img.complete && img.naturalWidth > 0 && img.onload) img.onload();
+  };
+  const retryLoad = async () => {
+    if (!isCurrent()) return;
+    const dataUrl = await fetchCoverData(pic);
+    if (!isCurrent()) return;
+    if (!dataUrl) { fail(); return; }
+    applySrc(dataUrl, true);
+  };
+  // First attempt uses the direct URL for instant display; retries go through
+  // the Rust fetch proxy (with its own transport retries) and backoff.
+  applySrc(pic, false);
+}
+
+function setupLazyCovers(container) {
+  if (!container) return;
+  const prev = listCoverObservers.get(container);
+  if (prev) { prev.disconnect(); listCoverObservers.delete(container); }
+  const imgs = Array.from(container.querySelectorAll('img[data-cover-src]'));
+  if (!imgs.length) return;
+  if (!('IntersectionObserver' in window)) {
+    imgs.forEach(img => { img.src = img.dataset.coverSrc; });
     return;
   }
-  wrap.classList.remove('has-cover');
-  img.onload = () => { wrap.classList.add('has-cover'); };
-  img.onerror = () => { wrap.classList.remove('has-cover'); img.removeAttribute('src'); };
-  img.src = pic;
-  if (img.complete && img.naturalWidth > 0) wrap.classList.add('has-cover');
+  const io = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const img = entry.target;
+      let st = listCoverState.get(img);
+      if (!st) {
+        st = { visible: false, loading: false, loaded: false, attempt: 0, gen: 0, timer: null };
+        listCoverState.set(img, st);
+      }
+      if (entry.isIntersecting) {
+        const wasVisible = st.visible;
+        st.visible = true;
+        if (!st.loaded && !st.loading) {
+          if (!wasVisible && st.attempt > COVER_RETRY_DELAYS.length) st.attempt = 0;
+          beginCoverLoad(img, container);
+        }
+      } else {
+        st.visible = false;
+        st.gen = (st.gen || 0) + 1;
+        st.loading = false;
+        if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+      }
+    }
+  }, { root: null, rootMargin: '0px', threshold: 0.01 });
+  listCoverObservers.set(container, io);
+  imgs.forEach(img => {
+    if (!listCoverState.has(img)) listCoverState.set(img, { visible: false, loading: false, loaded: false, attempt: 0, gen: 0, timer: null });
+    io.observe(img);
+  });
+}
+
+function beginCoverLoad(img, container) {
+  const st = listCoverState.get(img);
+  if (!st || !st.visible || st.loaded || st.loading) return;
+  const url = img.dataset.coverSrc;
+  if (!url) return;
+  if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+  const gen = st.gen = (st.gen || 0) + 1;
+  const attempt = st.attempt || 0; // retries already performed
+  const alive = () => st.gen === gen && st.visible && img.isConnected && !st.loaded;
+  const ok = () => {
+    if (st.gen !== gen) return;
+    img.onload = null; img.onerror = null;
+    st.loading = false; st.loaded = true; st.attempt = 0;
+    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+    const io = listCoverObservers.get(container);
+    if (io) io.unobserve(img);
+    img.classList.add('cover-loaded');
+  };
+  const fail = () => {
+    if (st.gen !== gen) return;
+    img.onload = null; img.onerror = null;
+    st.loading = false;
+    img.removeAttribute('src');
+    img.classList.remove('cover-loaded');
+    if (!st.visible || !img.isConnected) return;
+    st.attempt = attempt + 1;
+    if (st.attempt > COVER_RETRY_DELAYS.length) return;
+    const delay = COVER_RETRY_DELAYS[attempt];
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      if (st.gen === gen && st.visible && img.isConnected && !st.loaded) beginCoverLoad(img, container);
+    }, delay);
+  };
+  const apply = (src, isProxy) => {
+    if (st.gen !== gen) return;
+    img.onload = ok;
+    img.onerror = () => {
+      if (st.gen !== gen) return;
+      // A cached proxy result that cannot be decoded must not poison later retries.
+      if (isProxy) { try { state.coverDataCache.delete(url); } catch (_) {} }
+      fail();
+    };
+    img.src = src;
+    if (img.complete && img.naturalWidth > 0) ok();
+  };
+  st.loading = true;
+  if (attempt === 0) {
+    // Initial load: direct image request, only for the visible viewport area.
+    apply(url, false);
+    return;
+  }
+  // Retries: fetch through the Rust proxy (cached data URL), only while visible.
+  const finishProxy = (dataUrl) => {
+    if (!alive()) { if (st.gen === gen) st.loading = false; return; }
+    if (!dataUrl) { fail(); return; }
+    apply(dataUrl, true);
+  };
+  const cached = state.coverDataCache.get(url);
+  if (cached) { finishProxy(cached); return; }
+  invoke('fetch_cover', { url }).then(dataUrl => {
+    if (!alive()) return '';
+    if (dataUrl) cacheSet(state.coverDataCache, url, dataUrl, 40);
+    return dataUrl || '';
+  }).catch(() => '').then(finishProxy);
 }
 
 function cacheSong(s) { if (s && s.id) state.songs.set(s.id, s); }
@@ -313,7 +525,7 @@ function cacheSong(s) { if (s && s.id) state.songs.set(s.id, s); }
 function songRow(s, idx, listId) {
   const isQq = s.source === 'qq';
   if (isQq) state.qqSongs.set(s.mid, s); else cacheSong(s);
-  const pic = s.pic ? `<img class="song-cover" src="${esc(s.pic)}" loading="lazy" onerror="this.style.visibility='hidden'">` : `<div class="song-cover"></div>`;
+  const pic = s.pic ? `<img class="song-cover lazy-cover" alt="" data-cover-src="${esc(s.pic)}" decoding="async">` : `<div class="song-cover"></div>`;
   const action = isQq ? `qqDownloadSong('${esc(s.mid)}')` : `downloadSong(${s.id})`;
   return `<div class="song-row" onclick="playFrom('${listId}',${idx},event)">
     ${pic}
@@ -332,9 +544,10 @@ function renderSongs(el, songs, emptyText) {
   const keepScroll = el.dataset.scroll === '1' || el.classList.contains('scroll-list');
   if (keepScroll) el.dataset.scroll = '1';
   const cls = 'song-list' + (keepScroll ? ' scroll-list' : '');
-  if (!songs || !songs.length) { el.className = cls + ' empty-state'; el.innerHTML = emptyText; return; }
+  if (!songs || !songs.length) { el.className = cls + ' empty-state'; el.innerHTML = emptyText; setupLazyCovers(el); return; }
   el.className = cls;
   el.innerHTML = songs.map((s, i) => songRow(s, i, el.id)).join('');
+  setupLazyCovers(el);
 }
 
 // ==================== Session ====================
@@ -436,8 +649,11 @@ function renderAccountView() {
       <div class="login-status" id="qqImportStatus"></div>
     </details>
   </div>`;
+  const qqAvatarImg = q && q.avatar
+    ? `<img class="qq-avatar-img" src="${esc(q.avatar)}" alt="" loading="eager" referrerpolicy="no-referrer" onerror="this.remove()">`
+    : '';
   const qq = q ? `<div class="account-card">
-    <div class="account-avatar" style="display:grid;place-items:center;font-size:30px;color:#9ef3df">Q</div>
+    <div class="account-avatar qq-avatar"><span class="qq-avatar-fallback">Q</span>${qqAvatarImg}</div>
     <div style="flex:1;min-width:0">
       <h2 class="account-name">${esc(q.nickname || tr('QQ 音乐用户'))} <span class="badge green">${q.vip && Number(q.vip.svip) ? 'SVIP' : 'VIP'} ${q.vip ? (q.vip.level || '') : ''}</span></h2>
       <p class="account-sign">${tr('QQ 音乐账号 · UID {uid}', { uid: q.musicid })}</p>
@@ -531,12 +747,14 @@ function renderLibraryData(data) {
   renderSongs($('likedList'), data.liked, tr('还没有喜欢的歌曲'));
   $('likedSub').textContent = tr('共 {n} 首 · {platform}', { n: data.liked.length, platform: data.platform === 'qq' ? tr('QQ 音乐') : tr('网易云音乐') });
   $('playlistSub').textContent = tr('共 {n} 个歌单', { n: data.lists.length });
-  if (!data.lists.length) { $('playlistCards').className = 'playlist-grid empty-state'; $('playlistCards').innerHTML = tr('暂无歌单'); return; }
-  $('playlistCards').className = 'playlist-grid';
-  $('playlistCards').innerHTML = data.lists.map(p => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
-    ${p.cover ? `<img src="${esc(p.cover)}" onerror="this.style.visibility='hidden'">` : '<div class="song-cover"></div>'}
+  const cards = $('playlistCards');
+  if (!data.lists.length) { cards.className = 'playlist-grid empty-state'; cards.innerHTML = tr('暂无歌单'); setupLazyCovers(cards); return; }
+  cards.className = 'playlist-grid';
+  cards.innerHTML = data.lists.map(p => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
+    ${p.cover ? `<img class="lazy-cover" alt="" data-cover-src="${esc(p.cover)}" decoding="async">` : '<div class="song-cover"></div>'}
     <div style="min-width:0"><div class="playlist-name">${esc(p.name)}</div><div class="playlist-sub">${esc(tr('{creator} · {count} 首', { creator: p.creator || '', count: p.count }))}${p.subscribed ? tr(' · 收藏') : ''}</div></div>
   </button>`).join('');
+  setupLazyCovers(cards);
 }
 
 function rebuildLikedSet(platform, liked) {
@@ -657,19 +875,30 @@ async function batchDownloadSongs(songs, label) {
   try { await invoke('begin_download_hold'); } catch (_) {}
   let stoppedByDisk = false;
   let finished = 0;
+  const failures = [];
   try {
     for (const s of songs) {
       const r = s.source === 'qq'
-        ? (state.qqSongs.set(s.mid, s), await qqDownloadSong(s.mid))
-        : (cacheSong(s), await downloadSong(s.id));
+        ? (state.qqSongs.set(s.mid, s), await qqDownloadSong(s.mid, { batch: true }))
+        : (cacheSong(s), await downloadSong(s.id, { batch: true }));
+      if (r && r.ok) { finished++; continue; }
+      failures.push({ name: s.name || tr('未知歌曲'), artist: s.artist || '', error: (r && r.error) || tr('下载失败') });
       if (r && r.diskFull) { stoppedByDisk = true; break; }
-      if (r && r.ok) finished++;
     }
   } finally {
     try { await invoke('end_download_hold'); } catch (_) {}
   }
-  if (stoppedByDisk) toast(tr('磁盘空间不足，已自动停止批量下载（已完成 {done}/{total} 首）', { done: finished, total: songs.length }), 'err');
-  else toast(tr('{label}批量下载完成', { label }), 'ok');
+  if (stoppedByDisk) {
+    toast(tr('磁盘空间不足，已自动停止批量下载（已完成 {done}/{total} 首）', { done: finished, total: songs.length }), 'err');
+  } else if (failures.length) {
+    toast(tr('批量下载完成：成功 {ok} 首，失败 {failed} 首', { ok: finished, failed: failures.length }), 'err');
+  } else {
+    toast(tr('{label}批量下载完成', { label }), 'ok');
+  }
+  if (failures.length) {
+    const summary = `${tr('成功 {ok} 首，失败 {failed} 首', { ok: finished, failed: failures.length })} · ${tr('以下歌曲下载失败：')}`;
+    showDownloadErrorSummary(tr('下载失败汇总'), summary, failures);
+  }
 }
 async function batchDownloadLiked() { await batchDownloadSongs((state.currentLibrary && state.currentLibrary.liked) || [], tr('我喜欢')); }
 async function batchDownloadCurrentPlaylist() { await batchDownloadSongs(state.currentPlaylistSongs || [], tr('歌单')); }
@@ -711,7 +940,8 @@ async function parseLink() {
 }
 
 // ==================== Download ====================
-async function downloadSong(songId) {
+async function downloadSong(songId, opts = {}) {
+  const batch = !!(opts && opts.batch);
   const song = state.songs.get(songId) || { name: tr('歌曲 {id}', { id: songId }), artist: '' };
   const task = { key: `${songId}-${Date.now()}`, songId, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
   state.tasks.unshift(task);
@@ -728,8 +958,9 @@ async function downloadSong(songId) {
   } catch (e) {
     const msg = String(e);
     task.status = 'error'; task.msg = msg;
-    toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
+    if (!batch) toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
     renderTasks();
+    if (!batch) showDownloadErrorSummary(tr('下载失败'), tr('该歌曲暂时无法下载，错误信息如下：'), [{ name: song.name, artist: song.artist || '', error: msg }]);
     return { ok: false, error: msg, diskFull: msg.includes('磁盘空间不足') };
   }
 }
@@ -934,7 +1165,8 @@ async function qqLogout() {
   toast(tr('已退出 QQ 音乐'));
 }
 
-async function qqDownloadSong(mid) {
+async function qqDownloadSong(mid, opts = {}) {
+  const batch = !!(opts && opts.batch);
   const song = state.qqSongs.get(mid) || { name: tr('QQ 歌曲 {mid}', { mid }), artist: '' };
   const task = { key: `qq-${mid}-${Date.now()}`, mid, songId: 0, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
   state.tasks.unshift(task);
@@ -951,8 +1183,9 @@ async function qqDownloadSong(mid) {
   } catch (e) {
     const msg = String(e);
     task.status = 'error'; task.msg = msg;
-    toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
+    if (!batch) toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
     renderTasks();
+    if (!batch) showDownloadErrorSummary(tr('下载失败'), tr('该歌曲暂时无法下载，错误信息如下：'), [{ name: song.name, artist: song.artist || '', error: msg }]);
     return { ok: false, error: msg, diskFull: msg.includes('磁盘空间不足') };
   }
 }
@@ -1285,12 +1518,14 @@ function cacheSet(map, key, value, max) {
   map.set(key, value);
   if (map.size > max) map.delete(map.keys().next().value);
 }
+let playCoverRetryTimer = null;
 async function applyCoverTheme(s) {
   const reqId = ++state.player.coverReqId;
   const pic = s ? (s.pic || '') : '';
   const coverImg = $('playCover'), fallback = $('playCoverFallback');
   const showFallback = () => { coverImg.style.display = 'none'; fallback.style.display = 'grid'; };
   const showCover = () => { coverImg.style.display = 'block'; fallback.style.display = 'none'; };
+  if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
   coverImg.onload = null; coverImg.onerror = null;
   if (!pic) {
     showFallback();
@@ -1301,25 +1536,66 @@ async function applyCoverTheme(s) {
   // Keep the clean monochrome placeholder visible until the cover actually loads;
   // never leave an empty/broken <img> showing a white border.
   showFallback();
-  let theme = state.coverColorCache.get(pic);
-  let dataUrl = state.coverDataCache.get(pic);
-  if (!dataUrl) {
-    try { dataUrl = await invoke('fetch_cover', { url: pic }); cacheSet(state.coverDataCache, pic, dataUrl, 40); }
-    catch (_) { dataUrl = ''; }
-  }
-  if (reqId !== state.player.coverReqId) return;
-  const finalSrc = dataUrl || pic;
-  coverImg.onload = () => { if (reqId === state.player.coverReqId) showCover(); };
-  coverImg.onerror = () => { if (reqId === state.player.coverReqId) showFallback(); };
-  coverImg.src = finalSrc;
-  if (coverImg.complete && coverImg.naturalWidth > 0) showCover();
-  if (!theme && dataUrl) {
-    theme = await extractThemeFromDataUrl(dataUrl);
-    if (reqId !== state.player.coverReqId) return;
-    cacheSet(state.coverColorCache, pic, theme, 300);
-  }
-  if (reqId !== state.player.coverReqId) return;
-  document.documentElement.style.setProperty('--theme-rgb', theme || DEFAULT_THEME);
+  coverImg.removeAttribute('src');
+  document.documentElement.style.setProperty('--theme-rgb', state.coverColorCache.get(pic) || DEFAULT_THEME);
+  const isCurrent = () => reqId === state.player.coverReqId;
+  let failures = 0;
+  let done = false;
+  let seq = 0;
+  const scheduleRetry = () => {
+    if (!isCurrent() || done) return;
+    if (failures >= COVER_RETRY_DELAYS.length) return;
+    const delay = COVER_RETRY_DELAYS[failures];
+    failures++;
+    if (playCoverRetryTimer) clearTimeout(playCoverRetryTimer);
+    playCoverRetryTimer = setTimeout(() => {
+      playCoverRetryTimer = null;
+      if (isCurrent()) tryLoad();
+    }, delay);
+  };
+  const tryLoad = async () => {
+    if (!isCurrent() || done) return;
+    const mySeq = ++seq;
+    // Request via Rust proxy + cache for robust delivery and color extraction;
+    // if that fails, still try the direct image URL once before backing off.
+    let dataUrl = state.coverDataCache.get(pic) || '';
+    if (!dataUrl) {
+      dataUrl = await fetchCoverData(pic);
+      if (!isCurrent() || done || mySeq !== seq) return;
+    }
+    const finalSrc = dataUrl || pic;
+    let settled = false;
+    const onOk = async () => {
+      if (settled || !isCurrent() || mySeq !== seq) return;
+      settled = true;
+      done = true;
+      if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
+      coverImg.onload = null; coverImg.onerror = null;
+      showCover();
+      let theme = state.coverColorCache.get(pic);
+      if (!theme && dataUrl) {
+        theme = await extractThemeFromDataUrl(dataUrl);
+        if (!isCurrent()) return;
+        cacheSet(state.coverColorCache, pic, theme, 300);
+      }
+      if (!isCurrent()) return;
+      document.documentElement.style.setProperty('--theme-rgb', theme || DEFAULT_THEME);
+    };
+    const onErr = () => {
+      if (settled || !isCurrent() || mySeq !== seq) return;
+      settled = true;
+      coverImg.onload = null; coverImg.onerror = null;
+      if (dataUrl) { try { state.coverDataCache.delete(pic); } catch (_) {} }
+      showFallback();
+      coverImg.removeAttribute('src');
+      if (isCurrent() && !done) scheduleRetry();
+    };
+    coverImg.onload = onOk;
+    coverImg.onerror = onErr;
+    coverImg.src = finalSrc;
+    if (coverImg.complete && coverImg.naturalWidth > 0) onOk();
+  };
+  tryLoad();
 }
 
 // ---------- Full player view ----------
@@ -1354,12 +1630,13 @@ function renderPlayQueue() {
   $('playQueueCount').textContent = list.length;
   $('playQueueSub').textContent = tr('{n} 首', { n: list.length });
   const box = $('playQueueList');
-  if (!list.length) { box.innerHTML = `<div class="play-queue-empty">${tr('播放列表为空')}</div>`; return; }
+  if (!list.length) { box.innerHTML = `<div class="play-queue-empty">${tr('播放列表为空')}</div>`; setupLazyCovers(box); return; }
   box.innerHTML = list.map((s, i) => `<button class="play-queue-item ${i === state.player.index ? 'active' : ''}" onclick="playQueueIndex(${i})">
-    ${s.pic ? `<img src="${esc(s.pic)}" loading="lazy" onerror="this.style.visibility='hidden'">` : '<div class="play-queue-cover"></div>'}
+    ${s.pic ? `<img class="lazy-cover" alt="" data-cover-src="${esc(s.pic)}" decoding="async">` : '<div class="play-queue-cover"></div>'}
     <div class="play-queue-main"><div class="play-queue-name">${esc(s.name || tr('未知歌曲'))}</div><div class="play-queue-artist">${esc(s.artist || '')}</div></div>
     <div class="play-queue-dur">${s.duration ? fmtDuration(Number(s.duration)) : ''}</div>
   </button>`).join('');
+  setupLazyCovers(box);
 }
 async function playQueueIndex(i) {
   if (!state.player.queue[i]) return;
@@ -1502,6 +1779,44 @@ function seekToTime(t) {
   a.currentTime = Math.max(0, Math.min(a.duration, Number(t) || 0));
   pushSmtc(true);
 }
+function seekAudioBy(delta) {
+  const a = audioEl();
+  if (!a.src) return;
+  const cur = Number(a.currentTime) || 0;
+  const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+  const target = Math.max(0, Math.min(dur || Infinity, cur + delta));
+  try { a.currentTime = target; } catch (_) { return; }
+  updateProgressUI(a);
+  pushSmtc(true);
+}
+// Player-view keyboard shortcuts: L / Z toggle favorite, ArrowLeft / ArrowRight
+// seek ±5s, Space toggles play/pause.
+function handlePlayerShortcut(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  const target = e.target;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return false;
+  const playView = $('playView');
+  if (!playView || playView.classList.contains('hidden')) return false;
+  if (document.querySelector('.modal-mask:not(.hidden)')) return false;
+  const code = e.code || '';
+  const key = (e.key || '').toLowerCase();
+  const isLike = code === 'KeyL' || code === 'KeyZ' || key === 'l' || key === 'z';
+  const isLeft = code === 'ArrowLeft' || key === 'arrowleft';
+  const isRight = code === 'ArrowRight' || key === 'arrowright';
+  const isSpace = code === 'Space' || key === ' ' || key === 'spacebar';
+  if (!isLike && !isLeft && !isRight && !isSpace) return false;
+  e.preventDefault();
+  if (isLike) {
+    if (!e.repeat) toggleFavorite();
+  } else if (isLeft) {
+    seekAudioBy(-5);
+  } else if (isRight) {
+    seekAudioBy(5);
+  } else if (isSpace) {
+    if (!e.repeat) togglePlay();
+  }
+  return true;
+}
 
 async function playFrom(listId, idx, ev) {
   if (ev && ev.target && ev.target.closest('button')) return;
@@ -1521,16 +1836,28 @@ async function playFrom(listId, idx, ev) {
   await playCurrent(false);
 }
 
+const PLAY_URL_TIMEOUT_MS = 10000;
 async function playCurrent(keepTime = false) {
   const s = state.player.queue[state.player.index];
   if (!s) return;
   state.player.current = s;
   const reqId = ++state.player.playReqId;
-  audioEl().loop = state.player.mode === 'single';
+  const a = audioEl();
+  const resumeAt = keepTime ? (Number(a.currentTime) || 0) : 0;
+  // Stop the previous track before requesting the new URL.  If the request
+  // fails, nothing from the previous song may keep playing in the background.
+  a.onloadedmetadata = null;
+  a.pause();
+  a.removeAttribute('src');
+  a.load();
+  a.loop = state.player.mode === 'single';
   $('playerTitle').textContent = s.name || tr('未知歌曲');
   $('playerArtist').textContent = `${s.artist || ''}${s.album ? ' · ' + s.album : ''}`;
   updateNowPlayingSource(s);
   updateFavoriteUI();
+  updatePlayIcons();
+  updateProgressUI(a);
+  pushSmtc(true);
   setMiniCover(s.pic || '');
   const source = songSource(s);
   if ($('playerQuality').dataset.source !== source) fillPlayerQuality(source);
@@ -1543,19 +1870,57 @@ async function playCurrent(keepTime = false) {
   loadPlayerLyrics(s);
   syncPlayView(true);
   try {
-    const info = await invoke('play_url', { source, key: songKey(s), quality: q, mediaMid: s.media_mid || '' });
+    // Never let a stalled source lookup block playback controls: fail cleanly
+    // after a short timeout so previous/next songs remain usable.
+    const info = await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(tr('获取音质超时，请稍后重试'));
+      }, PLAY_URL_TIMEOUT_MS);
+      invoke('play_url', { source, key: songKey(s), quality: q, mediaMid: s.media_mid || '' }).then((res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      }, (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
     if (reqId !== state.player.playReqId) return;
-    const a = audioEl();
-    const t = keepTime ? a.currentTime : 0;
+    a.onloadedmetadata = () => {
+      if (reqId !== state.player.playReqId) return;
+      if (keepTime && resumeAt > 0) {
+        try {
+          const d = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+          a.currentTime = d ? Math.min(resumeAt, Math.max(0, d - 0.05)) : resumeAt;
+        } catch (_) {}
+      }
+      a.play().catch((err) => {
+        if (reqId !== state.player.playReqId) return;
+        if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) return;
+        updatePlayIcons();
+      });
+    };
     a.src = info.url; a.load();
-    a.onloadedmetadata = () => { if (keepTime && t) a.currentTime = t; a.play().catch(() => {}); };
     setActualQuality(info);
     pushSmtc(true);
     const qText = trQuality(info.label || info.quality || '');
     toast(info.degraded ? tr('正在播放：{name}（已自动降级为 {quality}）', { name: s.name, quality: qText }) : tr('正在播放：{name}', { name: s.name }));
   } catch (e) {
     if (reqId !== state.player.playReqId) return;
+    a.onloadedmetadata = null;
+    a.pause();
+    a.removeAttribute('src');
+    a.load();
     setActualQuality('error');
+    updatePlayIcons();
+    updateProgressUI(a);
+    pushSmtc(true);
     toast(tr('播放失败：{err}', { err: e }), 'err');
   }
 }
@@ -1698,6 +2063,20 @@ window.addEventListener('DOMContentLoaded', async () => {
   a.addEventListener('ended', () => { nextSong(true); });
   a.addEventListener('loadedmetadata', () => { syncPlayView(false); pushSmtc(true); });
   a.addEventListener('durationchange', () => { updateProgressUI(a); pushSmtc(true); });
+  a.addEventListener('error', () => {
+    if (!a.src) return;
+    // A resolved URL can still fail at the CDN/decoder.  Stop and clear it so
+    // the UI does not claim playback while nothing is actually playing.
+    a.onloadedmetadata = null;
+    try { a.pause(); } catch (_) {}
+    a.removeAttribute('src');
+    a.load();
+    setActualQuality('error');
+    updatePlayIcons();
+    updateProgressUI(a);
+    pushSmtc(true);
+    toast(tr('播放失败：{err}', { err: tr('音频加载失败') }), 'err');
+  });
   a.addEventListener('seeked', () => pushSmtc(true));
   const seekByPct = (v) => { const d = a.duration || 0; if (d) a.currentTime = d * (Number(v) / 100); };
   $('progressBar').addEventListener('input', (e) => seekByPct(e.target.value));
@@ -1705,8 +2084,21 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('playerQuality').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
   $('playQualitySelect').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('playView').classList.contains('hidden')) closePlayerView();
+    if (e.key === 'F11' || e.code === 'F11') {
+      e.preventDefault();
+      if (!e.repeat) toggleFullscreen();
+      return;
+    }
+    if (e.key === 'Escape' && !$('closeWarnModal').classList.contains('hidden')) { cancelCloseWarning(); return; }
+    if (e.key === 'Escape' && !$('playView').classList.contains('hidden')) { closePlayerView(); return; }
+    handlePlayerShortcut(e);
   });
+
+  try {
+    await listen('close-blocked', (ev) => {
+      openCloseWarning(ev && ev.payload ? ev.payload.active : 0);
+    });
+  } catch (_) {}
 
   try {
     await listen('media-command', (ev) => {

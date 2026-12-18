@@ -1,5 +1,7 @@
 //! QQ Music protocol using the Web comm channel (no QIMEI required).
 use std::sync::Arc;
+use base64::Engine as _;
+use futures_util::StreamExt;
 use rand::Rng;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
@@ -88,12 +90,32 @@ fn join_artists(song: &Value) -> String {
     song["singer"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default()
 }
 
+/// Cover URL for a raw `track_info` / search item.
+///
+/// Regular tracks use the album cover (`T002` from `album.mid`).  Album-less
+/// uploads (e.g. instrumental / UGC tracks) leave `album.mid` empty but carry
+/// a valid cover id in `vs[1]`, exposed as the `T062` photo set by QQ Music's
+/// own song page.  Returning an empty URL only when neither source exists.
+pub fn cover_url(song: &Value, size: u32) -> String {
+    let album_mid = song["album"]["mid"].as_str().unwrap_or("").trim();
+    if !album_mid.is_empty() {
+        return format!("https://y.qq.com/music/photo_new/T002R{size}x{size}M000{album_mid}.jpg");
+    }
+    if let Some(id) = song["vs"].as_array().and_then(|a| a.get(1)).and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return format!("https://y.qq.com/music/photo_new/T062R{size}x{size}M000{id}.jpg");
+    }
+    String::new()
+}
+
 pub fn normalize(song: &Value) -> Value {
     let mid = song["mid"].as_str().unwrap_or("").to_string();
     let album = &song["album"];
     let album_mid = album["mid"].as_str().unwrap_or("");
     let media_mid = song["file"]["media_mid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&mid);
-    let pic = if album_mid.is_empty() { String::new() } else { format!("https://y.qq.com/music/photo_new/T002R300x300M000{album_mid}.jpg") };
+    let pic = cover_url(song, 300);
     json!({
         "id": song["id"].as_i64().unwrap_or(0),
         "mid": mid,
@@ -370,15 +392,31 @@ fn qq_quality_chain(requested: &str, playable_only: bool) -> Vec<&'static str> {
     chain
 }
 
-fn qrc_xml_to_lrc(xml: &str) -> String {
+fn qrc_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
+        .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&#10;", "\n").replace("&#13;", "")
+}
+
+/// Extract the `LyricContent` attribute from a QRC XML document.  Some tracks
+/// (instrumental placeholders / older plain LRC) decrypt to plain `[mm:ss]`
+/// lyrics instead of QRC XML, in which case `None` is returned.
+fn qrc_extract_content(text: &str) -> Option<String> {
     let re = regex::Regex::new(r#"(?s)LyricContent="(.*?)"\s*/>"#).unwrap();
-    let content = match re.captures(xml) {
-        Some(c) => c[1].to_string(),
-        None => return String::new(),
+    re.captures(text).map(|c| qrc_unescape(&c[1]))
+}
+
+fn plain_lrc(text: &str) -> Option<String> {
+    let plain = text.trim();
+    if plain.is_empty() { return None; }
+    if plain.lines().any(|l| l.trim_start().starts_with('[')) { Some(plain.to_string()) } else { None }
+}
+
+fn qrc_xml_to_lrc(xml: &str) -> String {
+    let content = match qrc_extract_content(xml) {
+        Some(c) => c,
+        None => return plain_lrc(xml).unwrap_or_default(),
     };
-    let content = content
-        .replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&#10;", "\n").replace("&#13;", "");
     let re_line = regex::Regex::new(r"^\[(\d+),(\d+)\](.*)$").unwrap();
     let re_time = regex::Regex::new(r"\(\d+,\d+\)").unwrap();
     let mut out = Vec::new();
@@ -401,15 +439,41 @@ fn qrc_xml_to_lrc(xml: &str) -> String {
 }
 
 fn qrc_xml_to_rich_text(xml: &str) -> String {
-    let re = regex::Regex::new(r#"(?s)LyricContent="(.*?)"\s*/>"#).unwrap();
-    let content = match re.captures(xml) {
-        Some(c) => c[1].to_string(),
-        None => return String::new(),
-    };
-    content
-        .replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
-        .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&#10;", "\n").replace("&#13;", "")
+    match qrc_extract_content(xml) {
+        Some(c) => c,
+        None => plain_lrc(xml).unwrap_or_default(),
+    }
+}
+
+fn decode_plain_lyric(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() { return String::new(); }
+    match base64::engine::general_purpose::STANDARD.decode(t) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => t.to_string(),
+    }
+}
+
+/// Plain (unencrypted base64) lyric fallback.  Used when `crypt=1` returns
+/// content that is neither QRC XML nor plain LRC, so legacy/instrumental
+/// tracks still surface their lyric/placeholder instead of appearing empty.
+async fn lyric_plain(client: &Client, cred: &QqCred, mid: &str) -> Result<(String, String), String> {
+    let d = call(client, cred, "music.musichallSong.PlayLyricInfo", "GetPlayLyricInfo", json!({
+        "songMID": mid, "crypt": 0, "lrc_t": 0, "qrc": 0, "qrc_t": 0, "roma": 0, "roma_t": 0,
+        "trans": 1, "trans_t": 0, "type": 1, "userIP": "127.0.0.1", "ct": 11, "cv": 14090008
+    })).await?;
+    Ok((
+        decode_plain_lyric(d["lyric"].as_str().unwrap_or("")),
+        decode_plain_lyric(d["trans"].as_str().unwrap_or("")),
+    ))
+}
+
+fn decode_rich_part(raw: &str) -> String {
+    if raw.is_empty() { return String::new(); }
+    match crate::qrc::qrc_decrypt(raw) {
+        Ok(xml) => qrc_xml_to_rich_text(&xml),
+        Err(_) => qrc_xml_to_rich_text(raw),
+    }
 }
 
 pub async fn lyric_rich(client: &Client, cred: &QqCred, mid: &str) -> Result<Value, String> {
@@ -418,19 +482,18 @@ pub async fn lyric_rich(client: &Client, cred: &QqCred, mid: &str) -> Result<Val
         "trans": 1, "trans_t": 0, "type": 1, "userIP": "127.0.0.1", "ct": 11, "cv": 14090008
     })).await?;
     let raw = d["lyric"].as_str().unwrap_or("");
-    let orig = if raw.is_empty() { String::new() } else {
-        match crate::qrc::qrc_decrypt(raw) {
-            Ok(xml) => qrc_xml_to_rich_text(&xml),
-            Err(_) => raw.to_string(),
-        }
-    };
     let raw_t = d["trans"].as_str().unwrap_or("");
-    let trans = if raw_t.is_empty() { String::new() } else {
-        match crate::qrc::qrc_decrypt(raw_t) {
-            Ok(xml) => qrc_xml_to_rich_text(&xml),
-            Err(_) => raw_t.to_string(),
+    let mut orig = decode_rich_part(raw);
+    let mut trans = decode_rich_part(raw_t);
+    if orig.trim().is_empty() {
+        if let Ok((o, t)) = lyric_plain(client, cred, mid).await {
+            if !o.trim().is_empty() { orig = o; }
+            if trans.trim().is_empty() && !t.trim().is_empty() { trans = t; }
         }
-    };
+    }
+    if orig.trim().is_empty() && !raw.is_empty() {
+        orig = qrc_xml_to_rich_text(raw);
+    }
     Ok(crate::lyrics::parse_rich(&orig, &trans))
 }
 
@@ -440,42 +503,110 @@ pub async fn lyric(client: &Client, cred: &QqCred, mid: &str) -> Result<(String,
         "trans": 1, "trans_t": 0, "type": 1, "userIP": "127.0.0.1", "ct": 11, "cv": 14090008
     })).await?;
     let raw = d["lyric"].as_str().unwrap_or("");
-    let orig = if raw.is_empty() { String::new() } else {
-        let xml = crate::qrc::qrc_decrypt(raw)?;
-        qrc_xml_to_lrc(&xml)
-    };
     let raw_t = d["trans"].as_str().unwrap_or("");
-    let trans = if raw_t.is_empty() { String::new() } else {
-        crate::qrc::qrc_decrypt(raw_t).map(|x| qrc_xml_to_lrc(&x)).unwrap_or_default()
+    let decode_part = |text: &str| -> String {
+        if text.is_empty() { return String::new(); }
+        match crate::qrc::qrc_decrypt(text) {
+            Ok(xml) => qrc_xml_to_lrc(&xml),
+            Err(_) => qrc_xml_to_lrc(text),
+        }
     };
+    let mut orig = decode_part(raw);
+    let mut trans = decode_part(raw_t);
+    if orig.trim().is_empty() {
+        if let Ok((o, t)) = lyric_plain(client, cred, mid).await {
+            if !o.trim().is_empty() { orig = o; }
+            if trans.trim().is_empty() && !t.trim().is_empty() { trans = t; }
+        }
+    }
     Ok((orig, trans))
 }
 
 async fn song_url_one(client: &Client, cred: &QqCred, mid: &str, media_mid: &str, quality: &str) -> Result<String, String> {
     let ext = quality_ext(quality);
+    // QQ Music names a concrete media file as "<quality><media_mid>.<ext>" (a
+    // single media mid).  The old "<mid><mid>" form resolved to non-existent
+    // files and broke playback/download with 403/404 from the CDN.
     let file_mid = if media_mid.is_empty() { mid } else { media_mid };
-    let filename = format!("{quality}{file_mid}{file_mid}.{ext}");
+    let filename = format!("{quality}{file_mid}.{ext}");
     let guid = rand_hex(32);
-    let d = call(client, cred, "music.vkey.GetVkey", "UrlGetVkey", json!({
+    // Use the classic PC vkey endpoint with platform "20" and playback context
+    // ctx=1.  Without ctx=1 QQ now answers result 104003 ("no permission")
+    // for every quality even on an entitled account, which is why playback
+    // used to fail while the official mobile app could still play the song.
+    let d = call(client, cred, "vkey.GetVkeyServer", "CgiGetVkey", json!({
         "guid": guid, "songmid": [mid], "songtype": [0], "filename": [filename],
-        "uin": cred.str_musicid, "loginflag": 1, "platform": "23", "h5queryversion": 1,
-        "nettype": "", "jsonpCallback": "jsonp1", "cms": 0, "firstlogin": 1, "newver": 1, "nohash": 0,
-        "format": "json", "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0, "needNewCode": 0,
-        "songmid_pre": "", "soundname": "", "bitrate": 0, "quality": quality
+        "uin": cred.str_musicid, "loginflag": 1, "platform": "20", "ctx": 1
     })).await?;
     let info = d["midurlinfo"].as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
     let purl = info["purl"].as_str().unwrap_or("");
     if purl.is_empty() {
         let result = info["result"].as_i64().unwrap_or(0);
-        let msg = if result == 104003 { "无权限 / 需要 VIP" } else if result == 104004 { "VKey 获取失败" } else { "无可用直链" };
+        let msg = match result {
+            104003 => "无权限 / 需要 VIP",
+            104004 => "VKey 获取失败",
+            104005 => "该音质文件不存在",
+            104009 => "播放票据无效",
+            104013 => "播放设备受限",
+            _ => "无可用直链",
+        };
         return Err(msg.to_string());
     }
     if purl.starts_with("http://") || purl.starts_with("https://") { return Ok(purl.to_string()); }
     let sip = d["sip"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str());
     Ok(match sip {
-        Some(base) => format!("{base}{purl}"),
-        None => format!("https://isure.stream.qqmusic.qq.com/{purl}"),
+        Some(base) => format!("{}/{}", base.trim_end_matches('/'), purl.trim_start_matches('/')),
+        None => format!("https://isure.stream.qqmusic.qq.com/{}", purl.trim_start_matches('/')),
     })
+}
+
+fn url_entry(url: String, code: &str, requested: &str) -> Value {
+    json!({
+        "url": url,
+        "quality": code,
+        "ext": quality_ext(code),
+        "requested": requested,
+        "degraded": code != requested,
+    })
+}
+
+/// Lightweight CDN check used before starting a download: confirm the resolved
+/// link really serves audio (not a 403/404 page or JSON error) and supports
+/// range requests.  Only the first 1 KB is read and the stream is dropped.
+async fn media_url_ok(client: &Client, url: &str) -> Result<(), String> {
+    let builder = client.get(url)
+        .header(USER_AGENT, "Mozilla/5.0")
+        .header(REFERER, "https://y.qq.com/")
+        .header("Accept", "audio/*,*/*;q=0.8")
+        .header("Range", "bytes=0-1023")
+        .timeout(std::time::Duration::from_secs(15));
+    let resp = builder.send().await.map_err(|e| format!("CDN 校验失败: {e}"))?;
+    let status = resp.status();
+    if !(status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT) {
+        return Err(format!("CDN 返回 HTTP {status}"));
+    }
+    if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
+        let ct_l = ct.to_ascii_lowercase();
+        if ct_l.starts_with("text/") || ct_l.contains("json") || ct_l.contains("html") {
+            return Err(format!("CDN 返回非音频内容（{ct}）"));
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let first = match stream.next().await {
+        Some(Ok(b)) if !b.is_empty() => b,
+        Some(Err(e)) => return Err(format!("CDN 读取失败: {e}")),
+        _ => return Err("CDN 返回空内容".into()),
+    };
+    let head = &first[..first.len().min(96)];
+    let text = String::from_utf8_lossy(head);
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim_start();
+    if (trimmed.starts_with('{') && trimmed.contains("error"))
+        || trimmed.starts_with("<html") || trimmed.starts_with("<!doctype")
+    {
+        return Err("CDN 返回错误页面而非音频".into());
+    }
+    Ok(())
 }
 
 /// Resolve a QQ Music URL trying the requested quality first and automatically
@@ -492,19 +623,61 @@ pub async fn song_url_info(
     let mut last_err = String::new();
     for code in chain {
         match song_url_one(client, cred, mid, media_mid, code).await {
-            Ok(url) => {
-                return Ok(json!({
-                    "url": url,
-                    "quality": code,
-                    "ext": quality_ext(code),
-                    "requested": requested,
-                    "degraded": code != requested,
-                }));
-            }
+            Ok(url) => return Ok(url_entry(url, code, requested)),
             Err(e) => last_err = e,
         }
     }
     Err(if last_err.is_empty() { "当前歌曲暂无可用音质".into() } else { format!("当前歌曲暂无可用音质（{last_err}）") })
+}
+
+/// Same quality ladder as [`song_url_info`], but verifies the CDN link before
+/// returning it so downloads never start from a dead/unauthorized URL.  If a
+/// quality's link fails the CDN check, the next lower quality is tried.
+pub async fn song_url_info_verified(
+    client: &Client,
+    cred: &QqCred,
+    mid: &str,
+    media_mid: &str,
+    requested: &str,
+    playable_only: bool,
+) -> Result<Value, String> {
+    let chain = qq_quality_chain(requested, playable_only);
+    let mut last_err = String::new();
+    for code in chain {
+        match song_url_one(client, cred, mid, media_mid, code).await {
+            Ok(url) => match media_url_ok(client, &url).await {
+                Ok(()) => return Ok(url_entry(url, code, requested)),
+                Err(e) => last_err = format!("{code} 链接不可用（{e}）"),
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    Err(if last_err.is_empty() { "当前歌曲暂无可用音质".into() } else { format!("当前歌曲暂无可用音质（{last_err}）") })
+}
+
+/// File size advertised by the song detail for a given quality code, when QQ
+/// provides one.  Used to verify downloaded bytes are complete.
+pub fn expected_size(raw: &Value, quality: &str) -> Option<u64> {
+    let f = &raw["file"];
+    let v = match quality {
+        "AI00" => f["size_new"][0].as_u64(),
+        "Q000" => f["size_new"][1].as_u64(),
+        "Q001" => f["size_new"][2].as_u64(),
+        "O800" => f["size_new"][3].as_u64(),
+        "O801" => f["size_new"][5].as_u64(),
+        "Q003" => f["size_new"][6].as_u64(),
+        "DT03" => f["size_new"][9].as_u64(),
+        "F000" => f["size_flac"].as_u64(),
+        "O600" => f["size_192ogg"].as_u64(),
+        "O400" => f["size_96ogg"].as_u64(),
+        "M800" => f["size_320mp3"].as_u64(),
+        "M500" => f["size_128mp3"].as_u64(),
+        "C600" => f["size_192aac"].as_u64(),
+        "C400" => f["size_96aac"].as_u64(),
+        "C200" => f["size_48aac"].as_u64(),
+        _ => None,
+    };
+    v.filter(|n| *n > 0)
 }
 
 pub async fn song_url(client: &Client, cred: &QqCred, mid: &str, quality: &str) -> Result<String, String> {
