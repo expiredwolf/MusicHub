@@ -146,6 +146,7 @@
     '歌曲 {id}': 'Song {id}',
     'QQ 歌曲 {mid}': 'QQ Song {mid}',
     '开始下载：{name}': 'Downloading: {name}',
+    '该歌曲正在下载中，请稍候': 'This song is already downloading. Please wait.',
     '（已自动降级）': ' (quality lowered automatically)',
     '下载完成：{name}': 'Download complete: {name}',
     '下载完成：{name}（原下载目录无效，已自动回退）': 'Download complete: {name} (invalid folder, fell back automatically)',

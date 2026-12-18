@@ -145,7 +145,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.13');
+  const display = formatAppVersion(v || '1.0.16');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -946,6 +946,10 @@ async function parseLink() {
 // ==================== Download ====================
 async function downloadSong(songId, opts = {}) {
   const batch = !!(opts && opts.batch);
+  if (!batch && state.tasks.some(t => t.status === 'running' && t.songId === songId && !t.mid)) {
+    toast(tr('该歌曲正在下载中，请稍候'), 'err');
+    return { ok: false, duplicate: true };
+  }
   const song = state.songs.get(songId) || { name: tr('歌曲 {id}', { id: songId }), artist: '' };
   const task = { key: `${songId}-${Date.now()}`, songId, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
   state.tasks.unshift(task);
@@ -1171,6 +1175,10 @@ async function qqLogout() {
 
 async function qqDownloadSong(mid, opts = {}) {
   const batch = !!(opts && opts.batch);
+  if (!batch && state.tasks.some(t => t.status === 'running' && t.mid === mid)) {
+    toast(tr('该歌曲正在下载中，请稍候'), 'err');
+    return { ok: false, duplicate: true };
+  }
   const song = state.qqSongs.get(mid) || { name: tr('QQ 歌曲 {mid}', { mid }), artist: '' };
   const task = { key: `qq-${mid}-${Date.now()}`, mid, songId: 0, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
   state.tasks.unshift(task);
@@ -1687,6 +1695,93 @@ function updateCoverFlowMeta() {
   }
 }
 
+function clearCoverFlowSlideAnims() {
+  const track = $('coverFlowTrack');
+  if (!track) return;
+  if (track._cfSlideAnims) {
+    for (const anim of track._cfSlideAnims) { try { anim.cancel(); } catch (_) {} }
+    track._cfSlideAnims = null;
+  }
+  track.style.transform = '';
+  track.style.opacity = '';
+}
+
+function cancelCoverFlowSlide() {
+  const cf = state.coverFlow;
+  if (!cf) return;
+  cf.slideToken = (cf.slideToken || 0) + 1;
+  cf.sliding = false;
+  cf.slideTarget = cf.index;
+  clearCoverFlowSlideAnims();
+}
+
+const cfDelay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Animate Cover Flow selection to `target` without blocking callers.
+// Adjacent steps use the CSS card transitions; short gaps slide through each
+// intermediate cover; large jumps (e.g. shuffle) slide the old strip out and
+// the target strip in so even big changes read as a continuous swipe.
+async function animateCoverFlowTo(target) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  cf.slideTarget = target;
+  if (cf.sliding) return;
+  cf.sliding = true;
+  const token = ++cf.slideToken;
+  clearCoverFlowSlideAnims();
+  try {
+    while (cf.open && token === cf.slideToken) {
+      const to = cf.slideTarget;
+      if (to === cf.index) break;
+      const delta = to - cf.index;
+      const ad = Math.abs(delta);
+      if (ad <= 4) {
+        for (let step = 0; step < ad; step++) {
+          if (!cf.open || token !== cf.slideToken) return;
+          if (cf.slideTarget === cf.index) break;
+          if (Math.abs(cf.slideTarget - cf.index) > 4) break;
+          cf.index += Math.sign(cf.slideTarget - cf.index);
+          layoutCoverFlow();
+          if (cf.slideTarget === cf.index) break;
+          await cfDelay(95);
+        }
+        if (cf.slideTarget === cf.index) break;
+        continue;
+      }
+      const track = $('coverFlowTrack'), stage = $('coverFlowStage');
+      if (!track || !stage) { cf.index = to; layoutCoverFlow(); break; }
+      const dir = Math.sign(delta);
+      const stageW = stage.clientWidth || window.innerWidth;
+      const dist = Math.min(stageW * 0.48, 540);
+      const out = track.animate(
+        [{ transform: 'translateX(0px)', opacity: 1 }, { transform: `translateX(${(-dir * dist).toFixed(1)}px)`, opacity: 0 }],
+        { duration: 165, easing: 'cubic-bezier(.4,0,.75,.35)', fill: 'forwards' }
+      );
+      track._cfSlideAnims = [out];
+      try { await out.finished; } catch (_) {}
+      if (!cf.open || token !== cf.slideToken) return;
+      const swapTo = cf.slideTarget;
+      const inDir = Math.sign(swapTo - cf.index) || dir;
+      cf.index = swapTo;
+      layoutCoverFlow();
+      const inn = track.animate(
+        [{ transform: `translateX(${(inDir * dist).toFixed(1)}px)`, opacity: 0 }, { transform: 'translateX(0px)', opacity: 1 }],
+        { duration: 300, easing: 'cubic-bezier(.16,.78,.24,1)', fill: 'both' }
+      );
+      track._cfSlideAnims = [out, inn];
+      try { await inn.finished; } catch (_) {}
+      if (!cf.open || token !== cf.slideToken) return;
+      clearCoverFlowSlideAnims();
+    }
+  } finally {
+    if (token === cf.slideToken) {
+      clearCoverFlowSlideAnims();
+      cf.sliding = false;
+      if (cf.open) layoutCoverFlow();
+    }
+  }
+}
+
 function refreshCoverFlowPlaying() {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
@@ -1698,14 +1793,13 @@ function refreshCoverFlowPlaying() {
   if (changed && idx >= 0 && idx < cf.queue.length) {
     // Next / previous / auto-advance: smoothly slide the newly playing song's
     // cover to the center, taking over whatever cover the user was browsing.
-    cf.index = idx;
-    layoutCoverFlow();
+    animateCoverFlowTo(idx);
     return;
   }
   const track = $('coverFlowTrack');
   if (track) {
-    for (let i = 0; i < track.children.length; i++) {
-      track.children[i].classList.toggle('playing', i === idx);
+    for (const el of track.children) {
+      el.classList.toggle('playing', Number(el.dataset.cfIndex) === idx);
     }
   }
   updateCoverFlowMeta();
@@ -1793,26 +1887,29 @@ async function loadCoverFlowArt(item, idx) {
   }
 }
 
-function renderCoverFlowTrack() {
+function createCoverFlowItem(idx) {
   const cf = state.coverFlow;
-  const track = $('coverFlowTrack');
-  if (!track) return;
-  track.innerHTML = cf.queue.map((s, i) => {
-    const playing = i === state.player.index;
-    const name = s.name || tr('未知歌曲');
-    const label = `${name}${s.artist ? ' - ' + s.artist : ''}`;
-    return `<button class="cf-item${playing ? ' playing' : ''}" type="button" data-cf-index="${i}" onclick="onCoverFlowItemClick(${i})" title="${esc(label)}" aria-label="${esc(label)}">
-      <span class="cf-frame">
-        <span class="cf-halo" aria-hidden="true"></span>
-        <span class="cf-art">
-          <img class="cf-img" alt="" decoding="async" referrerpolicy="no-referrer">
-          <span class="cf-fallback" aria-hidden="true"><morph-icon data-icon="music-2" data-size="46" data-stroke="1.4"></morph-icon></span>
-          <span class="cf-now" aria-hidden="true"><i></i><i></i><i></i></span>
-        </span>
+  const s = cf.queue[idx];
+  const el = document.createElement('button');
+  el.className = 'cf-item' + (idx === state.player.index ? ' playing' : '');
+  el.type = 'button';
+  el.dataset.cfIndex = String(idx);
+  const name = s.name || tr('未知歌曲');
+  const label = `${name}${s.artist ? ' - ' + s.artist : ''}`;
+  el.title = label;
+  el.setAttribute('aria-label', label);
+  el.innerHTML = `<span class="cf-frame">
+      <span class="cf-halo" aria-hidden="true"></span>
+      <span class="cf-art">
+        <img class="cf-img" alt="" decoding="async" referrerpolicy="no-referrer">
+        <span class="cf-fallback" aria-hidden="true"><morph-icon data-icon="music-2" data-size="46" data-stroke="1.4"></morph-icon></span>
+        <span class="cf-shade" aria-hidden="true"></span>
+        <span class="cf-now" aria-hidden="true"><i></i><i></i><i></i></span>
       </span>
-    </button>`;
-  }).join('');
-  initMorphIcons(track);
+    </span>`;
+  el.addEventListener('click', () => onCoverFlowItemClick(idx));
+  initMorphIcons(el);
+  return el;
 }
 
 let cfDrag = null;
@@ -1829,7 +1926,6 @@ function layoutCoverFlow() {
   const size = Math.round(Math.max(148, Math.min(620, w * 0.30, h * 0.60, vh * 0.56)));
   cf.size = size;
   track.style.setProperty('--cf-size', size + 'px');
-  const items = track.children;
   const step = size * 0.64;
   const spread = size * 0.30;
   let range = 3;
@@ -1840,19 +1936,25 @@ function layoutCoverFlow() {
     range = nextRange;
   }
   cf.range = range;
-  for (let i = 0; i < items.length; i++) {
-    const el = items[i];
-    const offset = i - cf.index;
+  // Keep only a small window of cards in the DOM (visible covers plus one
+  // preloaded buffer on each side). This avoids building hundreds of nodes
+  // when entering Cover Flow and lets slides animate without loading images.
+  const win = range + 1;
+  const lo = Math.max(0, cf.index - win);
+  const hi = Math.min(cf.queue.length - 1, cf.index + win);
+  for (const el of Array.from(track.children)) {
+    const idx = Number(el.dataset.cfIndex);
+    if (idx < lo || idx > hi) el.remove();
+  }
+  const existing = new Set(Array.from(track.children, el => Number(el.dataset.cfIndex)));
+  for (let idx = lo; idx <= hi; idx++) {
+    if (!existing.has(idx)) track.appendChild(createCoverFlowItem(idx));
+  }
+  const items = Array.from(track.children);
+  for (const el of items) {
+    const idx = Number(el.dataset.cfIndex);
+    const offset = idx - cf.index;
     const a = Math.abs(offset);
-    if (a > range) {
-      el.classList.add('cf-hidden');
-      el.classList.remove('selected', 'side');
-      el.tabIndex = -1;
-      el.setAttribute('aria-hidden', 'true');
-      continue;
-    }
-    el.classList.remove('cf-hidden');
-    el.removeAttribute('aria-hidden');
     if (el.dataset.cfNatW && el.dataset.cfNatH) fitCoverFlowFrame(el, Number(el.dataset.cfNatW), Number(el.dataset.cfNatH));
     else fitCoverFlowFrame(el, 0, 0);
     const x = offset === 0 ? 0 : Math.sign(offset) * (step + (a - 1) * spread);
@@ -1866,14 +1968,17 @@ function layoutCoverFlow() {
     el.style.setProperty('--cf-s', scale.toFixed(3));
     el.style.setProperty('--cf-o', opacity.toFixed(3));
     el.style.zIndex = String(100 - a);
+    const hidden = a > range;
+    el.classList.toggle('cf-hidden', hidden);
     el.classList.toggle('selected', offset === 0);
     el.classList.toggle('side', offset !== 0);
-    el.classList.toggle('playing', i === state.player.index);
+    el.classList.toggle('playing', idx === state.player.index);
     el.tabIndex = offset === 0 ? 0 : -1;
+    if (hidden) el.setAttribute('aria-hidden', 'true'); else el.removeAttribute('aria-hidden');
     el.setAttribute('aria-current', offset === 0 ? 'true' : 'false');
-    loadCoverFlowArt(el, i);
+    loadCoverFlowArt(el, idx);
   }
-  const sel = items[cf.index];
+  const sel = track.querySelector(`.cf-item[data-cf-index="${cf.index}"]`);
   applyCoverFlowGlow(sel ? (sel.style.getPropertyValue('--cf-rgb') || DEFAULT_THEME) : DEFAULT_THEME);
   const navTop = stage.offsetTop + stage.clientHeight * 0.35;
   const prevBtn = $('coverFlowPrev'), nextBtn = $('coverFlowNext');
@@ -1899,6 +2004,10 @@ function openCoverFlow() {
   cf.open = true;
   cf.size = 0;
   cf.dragJustEnded = 0;
+  cf.sliding = false;
+  cf.slideTarget = cf.index;
+  cf.slideToken = (cf.slideToken || 0) + 1;
+  clearCoverFlowSlideAnims();
   cfDrag = null;
   const ae = document.activeElement;
   if (ae && ae !== document.body && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) {
@@ -1911,12 +2020,8 @@ function openCoverFlow() {
   const flow = $('coverFlow');
   if (flow) flow.classList.remove('hidden', 'cf-dragging', 'cf-paused');
   const track = $('coverFlowTrack');
-  if (track) {
-    track.classList.remove('cf-dragging');
-    track.style.setProperty('--cf-drag', '0px');
-  }
+  if (track) track.innerHTML = '';
   applyCoverFlowGlow(DEFAULT_THEME);
-  renderCoverFlowTrack();
   layoutCoverFlow();
   requestAnimationFrame(() => { if (state.coverFlow.open) layoutCoverFlow(); });
 }
@@ -1925,6 +2030,7 @@ function closeCoverFlow() {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   cf.open = false;
+  cancelCoverFlowSlide();
   cfDrag = null;
   const flow = $('coverFlow');
   if (flow) flow.classList.add('hidden');
@@ -1932,11 +2038,7 @@ function closeCoverFlow() {
   const pv = $('playView');
   if (pv) pv.classList.remove('cover-flow-open');
   const track = $('coverFlowTrack');
-  if (track) {
-    track.classList.remove('cf-dragging');
-    track.style.setProperty('--cf-drag', '0px');
-    track.innerHTML = '';
-  }
+  if (track) track.innerHTML = '';
 }
 
 function setCoverFlowIndex(idx) {
@@ -1944,7 +2046,9 @@ function setCoverFlowIndex(idx) {
   if (!cf || !cf.open || !cf.queue.length) return;
   const next = Math.max(0, Math.min(cf.queue.length - 1, idx));
   if (next === cf.index) return;
+  cancelCoverFlowSlide();
   cf.index = next;
+  cf.slideTarget = next;
   layoutCoverFlow();
 }
 
@@ -1964,11 +2068,24 @@ async function onCoverFlowItemClick(idx) {
   await playQueueIndex(idx);
 }
 
+// Enter on a selected non-playing cover: start playback while staying in
+// Cover Flow (do not return to the regular player view).
+async function playCoverFlowSelection() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  const idx = cf.index;
+  if (idx === state.player.index) return;
+  cancelCoverFlowSlide();
+  await playQueueIndex(idx);
+}
+
 function onCoverFlowPointerDown(e) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
-  cfDrag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, dx: 0, active: false };
+  cancelCoverFlowSlide();
+  const now = performance.now();
+  cfDrag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, dx: 0, active: false, lastX: e.clientX, lastT: now, lastMoveT: now, vel: 0 };
 }
 
 function onCoverFlowPointerMove(e) {
@@ -1979,17 +2096,22 @@ function onCoverFlowPointerMove(e) {
     if (Math.abs(dx) < 8) return;
     if (Math.abs(dy) > Math.abs(dx) * 1.1) { cfDrag = null; return; }
     cfDrag.active = true;
+    cfDrag.lastX = e.clientX;
+    cfDrag.lastT = performance.now();
     const stage = $('coverFlowStage');
-    const track = $('coverFlowTrack');
     const flow = $('coverFlow');
     if (stage && stage.setPointerCapture) { try { stage.setPointerCapture(e.pointerId); } catch (_) {} }
-    if (track) track.classList.add('cf-dragging');
     if (flow) flow.classList.add('cf-dragging');
   }
   if (e.cancelable) e.preventDefault();
+  const now = performance.now();
+  const dt = Math.max(1, now - cfDrag.lastT);
+  const instV = (e.clientX - cfDrag.lastX) / dt; // px per ms
+  cfDrag.vel = cfDrag.vel * 0.6 + instV * 0.4;
+  cfDrag.lastX = e.clientX;
+  cfDrag.lastT = now;
+  cfDrag.lastMoveT = now;
   cfDrag.dx = dx;
-  const track = $('coverFlowTrack');
-  if (track) track.style.setProperty('--cf-drag', dx.toFixed(1) + 'px');
 }
 
 function endCoverFlowDrag(e) {
@@ -2001,25 +2123,24 @@ function endCoverFlowDrag(e) {
   if (stage && stage.releasePointerCapture && stage.hasPointerCapture && stage.hasPointerCapture(drag.id)) {
     try { stage.releasePointerCapture(drag.id); } catch (_) {}
   }
-  const track = $('coverFlowTrack');
-  if (track) {
-    track.classList.remove('cf-dragging');
-    track.style.setProperty('--cf-drag', '0px');
-  }
   const flow = $('coverFlow');
   if (flow) flow.classList.remove('cf-dragging');
   if (!drag.active) return;
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   cf.dragJustEnded = performance.now();
-  const size = cf.size || 300;
-  const stepPx = Math.max(64, size * 0.50);
+  // Swipe strength = distance + flick momentum. Covers themselves never move
+  // with the cursor; releasing snaps forward by the corresponding count.
   const dx = drag.dx;
-  let delta = 0;
-  if (Math.abs(dx) >= 30) {
-    delta = Math.sign(-dx) * Math.max(1, Math.min(4, Math.round(Math.abs(dx) / stepPx)));
-  }
-  if (delta) setCoverFlowIndex(cf.index + delta);
+  if (Math.abs(dx) < 30) return;
+  const size = cf.size || 300;
+  const unit = Math.max(110, size * 0.5);
+  const idle = performance.now() - drag.lastMoveT;
+  const speed = idle <= 160 ? Math.abs(drag.vel) : 0;
+  const momentum = Math.max(0, speed - 0.6) * 110;
+  const effective = Math.abs(dx) + momentum;
+  const count = Math.min(8, Math.max(1, Math.round(effective / unit)));
+  setCoverFlowIndex(cf.index + (dx < 0 ? count : -count));
 }
 
 // ---------- Full player view ----------
@@ -2069,7 +2190,7 @@ async function playQueueIndex(i) {
   const cur = currentQueueIndex();
   if (state.player.mode === 'random' && cur >= 0 && cur !== i) rememberPlayedIndex();
   state.player.index = i;
-  renderPlayQueue();
+  renderPlayQueueIfOpen();
   await playCurrent(false);
 }
 function renderPlayQueueIfOpen() { if (!$('playQueuePanel').classList.contains('hidden')) renderPlayQueue(); }
@@ -2176,9 +2297,11 @@ function syncPlayLyrics() {
   const box = $('playLyrics');
   const lines = state.player.lyricLines || [];
   if (!box || !lines.length) return;
-  const cur = audioEl().currentTime || 0;
+  // Strict synchronization against the media clock: no artificial look-ahead,
+  // so line activation and per-word progress land on their exact timestamps.
+  const cur = Math.max(0, Number(audioEl().currentTime) || 0);
   let idx = -1;
-  for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur + 0.15) idx = i; else break; }
+  for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur) idx = i; else break; }
   const lineEls = box.querySelectorAll('.play-lyric-line');
   if (idx !== state.player.activeLyric) {
     state.player.activeLyric = idx;
@@ -2193,8 +2316,8 @@ function syncPlayLyrics() {
     active.querySelectorAll('.lyric-word').forEach(w => {
       const st = Number(w.dataset.t) || 0;
       const en = Number(w.dataset.e) || st;
-      const sung = cur >= en - 0.02;
-      const singing = !sung && cur >= st - 0.02;
+      const sung = cur >= en;
+      const singing = !sung && cur >= st;
       w.classList.toggle('sung', sung);
       w.classList.toggle('singing', singing);
     });
@@ -2204,6 +2327,8 @@ function seekToTime(t) {
   const a = audioEl();
   if (!a.src || !isFinite(a.duration)) return;
   a.currentTime = Math.max(0, Math.min(a.duration, Number(t) || 0));
+  updateProgressUI(a);
+  syncPlayLyrics();
   pushSmtc(true);
 }
 function seekAudioBy(delta) {
@@ -2214,6 +2339,7 @@ function seekAudioBy(delta) {
   const target = Math.max(0, Math.min(dur || Infinity, cur + delta));
   try { a.currentTime = target; } catch (_) { return; }
   updateProgressUI(a);
+  syncPlayLyrics();
   pushSmtc(true);
 }
 // Player-view keyboard shortcuts: L / Z toggle favorite, Space toggles
@@ -2232,9 +2358,14 @@ function handlePlayerShortcut(e) {
   const isLeft = code === 'ArrowLeft' || key === 'arrowleft';
   const isRight = code === 'ArrowRight' || key === 'arrowright';
   const isSpace = code === 'Space' || key === ' ' || key === 'spacebar';
-  if (!isLike && !isLeft && !isRight && !isSpace) return false;
-  e.preventDefault();
+  const isEnter = code === 'Enter' || code === 'NumpadEnter' || key === 'enter';
   const cfOpen = !!(state.coverFlow && state.coverFlow.open);
+  if (!isLike && !isLeft && !isRight && !isSpace && !(isEnter && cfOpen)) return false;
+  e.preventDefault();
+  if (isEnter) {
+    if (!e.repeat) playCoverFlowSelection();
+    return true;
+  }
   if (isLike) {
     if (!e.repeat) toggleFavorite();
   } else if (isLeft) {
@@ -2489,13 +2620,15 @@ window.addEventListener('DOMContentLoaded', async () => {
   const a = audioEl();
   a.addEventListener('timeupdate', () => {
     updateProgressUI(a);
+    syncPlayLyrics();
     pushSmtc(false);
   });
-  a.addEventListener('play', () => { updatePlayIcons(); pushSmtc(true); });
+  a.addEventListener('play', () => { updatePlayIcons(); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
   a.addEventListener('pause', () => { updatePlayIcons(); pushSmtc(true); });
   a.addEventListener('ended', () => { nextSong(true); });
-  a.addEventListener('loadedmetadata', () => { syncPlayView(false); pushSmtc(true); });
+  a.addEventListener('loadedmetadata', () => { syncPlayView(false); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
   a.addEventListener('durationchange', () => { updateProgressUI(a); pushSmtc(true); });
+  a.addEventListener('seeking', () => { updateProgressUI(a); syncPlayLyrics(); });
   a.addEventListener('error', () => {
     if (!a.src) return;
     // A resolved URL can still fail at the CDN/decoder.  Stop and clear it so
@@ -2510,8 +2643,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     pushSmtc(true);
     toast(tr('播放失败：{err}', { err: tr('音频加载失败') }), 'err');
   });
-  a.addEventListener('seeked', () => pushSmtc(true));
-  const seekByPct = (v) => { const d = a.duration || 0; if (d) a.currentTime = d * (Number(v) / 100); };
+  a.addEventListener('seeked', () => { updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); });
+  const seekByPct = (v) => { const d = a.duration || 0; if (!d) return; a.currentTime = d * (Number(v) / 100); updateProgressUI(a); syncPlayLyrics(); pushSmtc(true); };
   $('progressBar').addEventListener('input', (e) => seekByPct(e.target.value));
   $('playProgress').addEventListener('input', (e) => seekByPct(e.target.value));
   $('playerQuality').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
@@ -2560,6 +2693,8 @@ window.addEventListener('DOMContentLoaded', async () => {
         const d = a.duration;
         if (isFinite(d) && d > 0) {
           a.currentTime = Math.max(0, Math.min(d, Number(p.position) || 0));
+          updateProgressUI(a);
+          syncPlayLyrics();
           pushSmtc(true);
         }
       }

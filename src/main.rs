@@ -783,7 +783,17 @@ fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
 fn sanitize(name: &str) -> String {
     let re = Regex::new(r#"[<>:"/\\|?*\x00-\x1f]"#).unwrap();
     let s = re.replace_all(name, "_").trim().trim_end_matches('.').to_string();
-    if s.is_empty() { "unknown".into() } else { s }
+    if s.is_empty() { return "unknown".into(); }
+    // Windows reserves device names such as CON/NUL/COM1 even with an
+    // extension; prefix them so the file can actually be created.
+    let stem = s.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_uppercase();
+    let bytes = stem.as_bytes();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (bytes.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && bytes[3].is_ascii_digit()
+            && bytes[3] != b'0');
+    if reserved { format!("_{s}") } else { s }
 }
 
 fn parse_song_id(input: &str) -> Option<i64> {
@@ -1028,6 +1038,38 @@ fn lofty_supported_ext(ext: &str) -> bool {
     matches!(ext, "flac" | "mp3" | "m4a" | "mp4" | "ogg" | "opus" | "wav")
 }
 
+static DOWNLOAD_FINALIZE_LOCK: Mutex<()> = Mutex::new(());
+static DOWNLOAD_PART_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Each invocation writes to its own temporary `.part` file so concurrent
+/// downloads (even of the same song) can never overwrite each other's stream.
+fn unique_part_path(dir: &std::path::Path, ext: &str) -> PathBuf {
+    let seq = DOWNLOAD_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(".musichub-{}-{}-{}.{}.part", std::process::id(), nanos, seq, ext))
+}
+
+/// Publish a completed `.part` file under a unique final name.  The lock keeps
+/// two concurrent downloads of the same song from choosing the same filename.
+fn finalize_download(part: &std::path::Path, dir: &std::path::Path, base: &str, ext: &str) -> Result<PathBuf, String> {
+    let _guard = DOWNLOAD_FINALIZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stem = sanitize(base);
+    let mut path = dir.join(format!("{}.{}", stem, ext));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{} ({}).{}", stem, n, ext));
+        n += 1;
+    }
+    if let Err(e) = std::fs::rename(part, &path) {
+        let _ = std::fs::remove_file(part);
+        return Err(e.to_string());
+    }
+    Ok(path)
+}
+
 #[tauri::command]
 async fn download_song(
     app: AppHandle,
@@ -1070,13 +1112,7 @@ async fn download_song(
     let (dir, dir_warning) = resolve_download_dir(&mut settings, false);
     let dir_fallback = dir_warning.is_some();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
-    let mut path = dir.join(format!("{}.{}", sanitize(&base), ext));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{} ({}).{}", sanitize(&base), n, ext));
-        n += 1;
-    }
-    let part = path.with_extension(format!("{}.part", ext));
+    let part = unique_part_path(&dir, ext);
 
     let resp = netease::send_retry(state.client.get(&url).header("User-Agent", "Mozilla/5.0").header("Referer", "https://music.163.com/"), "下载请求失败").await?;
     if !resp.status().is_success() {
@@ -1138,7 +1174,7 @@ async fn download_song(
             return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
         }
     }
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    let path = finalize_download(&part, &dir, &base, ext)?;
     if lofty_supported_ext(ext) {
         if let Err(e) = tagger::validate_audio(&path) {
             let _ = std::fs::remove_file(&path);
@@ -1478,13 +1514,7 @@ async fn qq_download(
     let (dir, dir_warning) = resolve_download_dir(&mut settings, true);
     let dir_fallback = dir_warning.is_some();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
-    let mut path = dir.join(format!("{}.{}", sanitize(&base), ext));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{} ({}).{}", sanitize(&base), n, ext));
-        n += 1;
-    }
-    let part = path.with_extension(format!("{}.part", ext));
+    let part = unique_part_path(&dir, ext);
     let resp = netease::send_retry(state.client.get(&url).header("User-Agent", "Mozilla/5.0").header("Referer", "https://y.qq.com/"), "下载请求失败").await?;
     if !resp.status().is_success() { return Err(format!("下载失败: HTTP {}", resp.status())); }
     if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
@@ -1553,7 +1583,7 @@ async fn qq_download(
             return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
         }
     }
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    let path = finalize_download(&part, &dir, &base, ext)?;
     if lofty_supported_ext(ext) {
         if let Err(e) = tagger::validate_audio(&path) {
             let _ = std::fs::remove_file(&path);
