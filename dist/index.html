@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MusicHub</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bg-orb orb-a"></div>
+<div class="bg-orb orb-b"></div>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><morph-icon data-icon="audio-lines" data-size="22" data-stroke="2"></morph-icon></div>
+      <div>
+        <div class="brand-name">MusicHub</div>
+        <div class="brand-sub" data-i18n="网易云音乐 · QQ 音乐">网易云音乐 · QQ 音乐</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item active" data-view="home" title="发现" data-i18n-title="发现"><morph-icon class="ico" data-icon="compass" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="发现">发现</span></button>
+      <button class="nav-item" data-view="search" title="搜索下载" data-i18n-title="搜索下载"><morph-icon class="ico" data-icon="search" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="搜索下载">搜索下载</span></button>
+      <button class="nav-item" data-view="library" title="我的音乐" data-i18n-title="我的音乐"><morph-icon class="ico" data-icon="heart" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="我的音乐">我的音乐</span></button>
+      <button class="nav-item" data-view="downloads" title="下载任务" data-i18n-title="下载任务"><morph-icon class="ico" data-icon="download" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="下载任务">下载任务</span></button>
+      <button class="nav-item" data-view="account" title="账号" data-i18n-title="账号"><morph-icon class="ico" data-icon="user-round" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="账号">账号</span></button>
+      <button class="nav-item" data-view="settings" title="设置" data-i18n-title="设置"><morph-icon class="ico" data-icon="settings" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="设置">设置</span></button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="mini-card" id="sidebarAccount">
+        <div class="mini-label" data-i18n="当前账号">当前账号</div>
+        <div class="mini-name" id="sidebarName">未登录</div>
+        <button class="btn btn-primary btn-sm" id="sidebarLoginBtn">扫码登录</button>
+      </div>
+      <div class="version" id="appVersion">v1.0.04 · 重要信息使用 Windows DPAPI 加密存储</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="viewTitle">发现</h1>
+        <p class="muted" id="viewSub">每日推荐与精选内容</p>
+      </div>
+      <div class="top-actions">
+        <button class="avatar-btn" id="topAccountBtn" title="账号">未登录</button>
+      </div>
+    </header>
+
+    <!-- HOME -->
+    <section class="view active" id="view-home">
+      <div class="hero" id="hero">
+        <div class="hero-copy">
+          <div class="pill">WELCOME TO MUSICHUB</div>
+          <h2 data-i18n-html="把喜欢的音乐，<br><span class=&quot;grad-text&quot;>留在自己的设备里。</span>">把喜欢的音乐，<br><span class="grad-text">留在自己的设备里。</span></h2>
+          <p data-i18n="搜索网易云音乐与 QQ 音乐曲库、解析歌曲链接，按设置中的最高音质自动降级下载，并将封面、歌词与元数据完整写入音频文件。">搜索网易云音乐与 QQ 音乐曲库、解析歌曲链接，按设置中的最高音质自动降级下载，并将封面、歌词与元数据完整写入音频文件。</p>
+          <div class="hero-actions">
+            <button class="btn btn-primary" onclick="openLogin('netease')" data-i18n="登录网易云账号">登录网易云账号</button>
+            <button class="btn btn-ghost" onclick="switchView('account')" data-i18n="登录 QQ 音乐">登录 QQ 音乐</button>
+          </div>
+        </div>
+        <div class="hero-art">
+          <div class="disc"></div>
+          <morph-icon class="note n1" data-icon="music-2" data-size="26" data-stroke="1.8"></morph-icon>
+          <morph-icon class="note n2" data-icon="audio-lines" data-size="26" data-stroke="1.8"></morph-icon>
+          <morph-icon class="note n3" data-icon="music-2" data-size="20" data-stroke="1.8"></morph-icon>
+        </div>
+      </div>
+
+      <div class="tabs platform-tabs" id="homePlatformTabs">
+        <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
+        <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
+      </div>
+      <div class="section-head">
+        <div><h2 id="dailyTitle">每日推荐</h2><p class="muted" id="dailySub">登录后为你生成</p></div>
+        <button class="btn btn-ghost btn-sm" onclick="loadHomeContent(true)" data-i18n="刷新">刷新</button>
+      </div>
+      <div id="dailyList" class="song-list empty-state">登录后查看推荐歌曲</div>
+    </section>
+
+    <!-- SEARCH -->
+    <section class="view" id="view-search">
+      <div class="tabs platform-tabs" id="searchPlatformTabs">
+        <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
+        <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
+      </div>
+      <div class="panel search-panel">
+        <div class="search-row">
+          <input id="searchInput" class="input input-lg" placeholder="搜索歌曲、歌手、专辑…  也可以粘贴歌曲链接 / ID" data-i18n-placeholder="搜索歌曲、歌手、专辑…  也可以粘贴歌曲链接 / ID">
+          <button class="btn btn-primary" onclick="doSearch()" data-i18n="搜索">搜索</button>
+          <button class="btn btn-ghost" onclick="parseLink()" data-i18n="解析链接">解析链接</button>
+        </div>
+        <div class="muted small" id="searchStatus" data-i18n="下载音质、元数据、歌词及保存目录请在「设置」中配置">下载音质、元数据、歌词及保存目录请在「设置」中配置</div>
+      </div>
+      <div id="searchResults" class="song-list empty-state" data-i18n="输入关键词或粘贴歌曲链接开始搜索">输入关键词或粘贴歌曲链接开始搜索</div>
+    </section>
+
+    <!-- LIBRARY -->
+    <section class="view" id="view-library">
+      <div class="tabs platform-tabs" id="libraryPlatformTabs">
+        <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
+        <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
+      </div>
+      <div class="two-col">
+        <div class="panel">
+          <div class="section-head compact">
+            <div><h2 data-i18n="我喜欢的音乐">我喜欢的音乐</h2><p class="muted" id="likedSub">登录后查看</p></div>
+            <div class="song-actions">
+              <button class="btn btn-ghost btn-sm" onclick="batchDownloadLiked()" data-i18n="批量下载">批量下载</button>
+              <button class="btn btn-ghost btn-sm" onclick="loadLibrary(true)" data-i18n="手动刷新">手动刷新</button>
+            </div>
+          </div>
+          <div id="likedList" class="song-list scroll-list empty-state">登录后查看收藏的歌曲</div>
+        </div>
+        <div class="panel">
+          <div class="section-head compact"><div><h2 data-i18n="我的歌单">我的歌单</h2><p class="muted" id="playlistSub">创建与收藏的歌单</p></div></div>
+          <div id="playlistCards" class="playlist-grid empty-state">登录后查看歌单</div>
+        </div>
+      </div>
+      <div class="panel hidden" id="playlistTracksPanel">
+        <div class="section-head compact">
+          <div><h2 id="playlistTracksTitle">歌单</h2><p class="muted" id="playlistTracksSub"></p></div>
+          <div class="song-actions">
+            <button class="btn btn-primary btn-sm" onclick="batchDownloadCurrentPlaylist()" data-i18n="批量下载歌单">批量下载歌单</button>
+            <button class="btn btn-ghost btn-sm" onclick="closePlaylist()" data-i18n="收起">收起</button>
+          </div>
+        </div>
+        <div id="playlistTracks" class="song-list scroll-list"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view" id="view-settings">
+      <div class="panel settings-general">
+        <div class="settings-general-copy">
+          <div class="field-label" data-i18n="显示语言">显示语言</div>
+          <div class="field-hint" data-i18n="界面显示语言，切换后立即生效">界面显示语言，切换后立即生效</div>
+        </div>
+        <select id="setLanguage" class="select settings-language-select" onchange="onLanguageChange()">
+          <option value="zh">简体中文</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+      <div class="two-col">
+        <div class="panel">
+          <div class="section-head compact"><div><h2 data-i18n="网易云音乐">网易云音乐</h2><p class="muted" data-i18n="下载最高音质、元数据、歌词与目录">下载最高音质、元数据、歌词与目录</p></div></div>
+          <div class="form-grid single">
+            <label><span data-i18n="下载最高音质">下载最高音质</span>
+              <select id="setNeQuality" class="select">
+                <option value="standard" data-i18n-quality="标准 16bit 44.1kHz Mp3">标准 16bit 44.1kHz Mp3</option>
+                <option value="exhigh" data-i18n-quality="极高 16bit 44.1kHz Mp3">极高 16bit 44.1kHz Mp3</option>
+                <option value="lossless" data-i18n-quality="无损 16bit 44.1kHz Flac">无损 16bit 44.1kHz Flac</option>
+                <option value="hires" data-i18n-quality="高解析 24bit 96kHz Flac">高解析 24bit 96kHz Flac</option>
+                <option value="jyeffect" data-i18n-quality="高清臻音 24bit 96kHz Flac">高清臻音 24bit 96kHz Flac</option>
+                <option value="sky" data-i18n-quality="沉浸环绕 24bit 96kHz Flac">沉浸环绕 24bit 96kHz Flac</option>
+                <option value="jymaster" data-i18n-quality="超清母带 24bit 192kHz Flac">超清母带 24bit 192kHz Flac</option>
+                <option value="dolby" data-i18n-quality="杜比全景声 24bit 48kHz Mp4">杜比全景声 24bit 48kHz Mp4</option>
+              </select>
+              <span class="field-hint" data-i18n="按最高标准拉取；歌曲没有该音质时会自动逐级降级重试。">按最高标准拉取；歌曲没有该音质时会自动逐级降级重试。</span>
+            </label>
+            <div class="check-group">
+              <label class="check"><input type="checkbox" id="setNeMeta"><span data-i18n="写入元数据与封面">写入元数据与封面</span></label>
+              <label class="check"><input type="checkbox" id="setNeLyrics"><span data-i18n="保存歌词文件（.lrc）">保存歌词文件（.lrc）</span></label>
+              <label class="check"><input type="checkbox" id="setNeEmbedLyrics"><span data-i18n="内嵌歌词到音频文件">内嵌歌词到音频文件</span></label>
+            </div>
+            <label><span data-i18n="下载目录">下载目录</span>
+              <div class="input-with-btn">
+                <input class="input" id="setNeDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('ne')" data-i18n="默认">默认</button>
+              </div>
+            </label>
+            <div class="field">
+              <div class="field-label" data-i18n="歌曲命名模板">歌曲命名模板</div>
+              <input class="input" id="setNeNaming" placeholder="{title} - {artist}" oninput="updateNamingPreview('ne')">
+              <div class="naming-tools">
+                <span class="muted small" data-i18n="可选按钮：">可选按钮：</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('ne','{artist}')" data-i18n="艺术家">艺术家</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('ne','{title}')" data-i18n="标题">标题</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="resetNaming('ne')" data-i18n="恢复默认">恢复默认</button>
+                <span class="muted small" data-i18n="“ - ”等分隔符请手动输入">“ - ”等分隔符请手动输入</span>
+              </div>
+              <div class="field-hint" id="setNeNamingPreview"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="section-head compact"><div><h2 data-i18n="QQ 音乐">QQ 音乐</h2><p class="muted" data-i18n="下载最高音质、元数据、歌词与目录">下载最高音质、元数据、歌词与目录</p></div></div>
+          <div class="form-grid single">
+            <label><span data-i18n="下载最高音质">下载最高音质</span>
+              <select id="setQqQuality" class="select">
+                <option value="AI00" data-i18n-quality="臻品母带 24bit 192kHz Flac">臻品母带 24bit 192kHz Flac</option>
+                <option value="Q000" data-i18n-quality="臻品音质 24bit 48kHz Flac">臻品音质 24bit 48kHz Flac</option>
+                <option value="Q001" data-i18n-quality="臻品全景声 5.1 24bit 48kHz Flac">臻品全景声 5.1 24bit 48kHz Flac</option>
+                <option value="Q003" data-i18n-quality="臻品全景声 7.1 24bit 48kHz Ogg">臻品全景声 7.1 24bit 48kHz Ogg</option>
+                <option value="DT03" data-i18n-quality="DTS:X 24bit 48kHz Mp4">DTS:X 24bit 48kHz Mp4</option>
+                <option value="F000" data-i18n-quality="SQ 无损 16bit 44.1kHz Flac">SQ 无损 16bit 44.1kHz Flac</option>
+                <option value="O801" data-i18n-quality="OGG 640 16bit 44.1kHz Ogg">OGG 640 16bit 44.1kHz Ogg</option>
+                <option value="M800" data-i18n-quality="MP3 320 16bit 44.1kHz Mp3">MP3 320 16bit 44.1kHz Mp3</option>
+                <option value="M500" data-i18n-quality="MP3 128 16bit 44.1kHz Mp3">MP3 128 16bit 44.1kHz Mp3</option>
+              </select>
+              <span class="field-hint" data-i18n="按最高标准拉取；歌曲没有该音质时会自动逐级降级重试。">按最高标准拉取；歌曲没有该音质时会自动逐级降级重试。</span>
+            </label>
+            <div class="check-group">
+              <label class="check"><input type="checkbox" id="setQqMeta"><span data-i18n="写入元数据与封面">写入元数据与封面</span></label>
+              <label class="check"><input type="checkbox" id="setQqLyrics"><span data-i18n="保存歌词文件（.lrc）">保存歌词文件（.lrc）</span></label>
+              <label class="check"><input type="checkbox" id="setQqEmbedLyrics"><span data-i18n="内嵌歌词到音频文件">内嵌歌词到音频文件</span></label>
+            </div>
+            <label><span data-i18n="下载目录">下载目录</span>
+              <div class="input-with-btn">
+                <input class="input" id="setQqDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('qq')" data-i18n="默认">默认</button>
+              </div>
+            </label>
+            <div class="field">
+              <div class="field-label" data-i18n="歌曲命名模板">歌曲命名模板</div>
+              <input class="input" id="setQqNaming" placeholder="{title} - {artist}" oninput="updateNamingPreview('qq')">
+              <div class="naming-tools">
+                <span class="muted small" data-i18n="可选按钮：">可选按钮：</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('qq','{artist}')" data-i18n="艺术家">艺术家</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('qq','{title}')" data-i18n="标题">标题</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="resetNaming('qq')" data-i18n="恢复默认">恢复默认</button>
+                <span class="muted small" data-i18n="“ - ”等分隔符请手动输入">“ - ”等分隔符请手动输入</span>
+              </div>
+              <div class="field-hint" id="setQqNamingPreview"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="panel settings-note">
+        <div class="song-meta" id="settingsNote"></div>
+      </div>
+      <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
+      <div class="login-status" id="settingsStatus"></div>
+      <div class="panel settings-note" style="margin-top:16px">
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.04</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+      </div>
+    </section>
+
+    <!-- DOWNLOADS -->
+    <section class="view" id="view-downloads">
+      <div class="panel">
+        <div class="section-head compact"><div><h2 data-i18n="下载任务">下载任务</h2><p class="muted" id="downloadSub">实时显示下载进度</p></div></div>
+        <div id="downloadList" class="task-list empty-state">暂无下载任务</div>
+      </div>
+    </section>
+
+    <!-- ACCOUNT -->
+    <section class="view" id="view-account">
+      <div id="accountPanel" class="panel"></div>
+    </section>
+  </main>
+</div>
+
+<!-- LOGIN MODAL -->
+<div class="modal-mask hidden" id="loginModal">
+  <div class="modal login-modal">
+    <button class="modal-close" onclick="closeLogin()" title="关闭" data-i18n-title="关闭"><morph-icon data-icon="x" data-size="16" data-stroke="2"></morph-icon></button>
+    <h2 data-i18n="登录网易云音乐">登录网易云音乐</h2>
+    <p class="muted" data-i18n="Cookie 经 Windows DPAPI 加密后保存在本机，不会上传到任何第三方。">Cookie 经 Windows DPAPI 加密后保存在本机，不会上传到任何第三方。</p>
+    <div class="tabs" id="loginTabs">
+      <button class="tab active" data-tab="netease" data-i18n="网易云 App 扫码">网易云 App 扫码</button>
+      <button class="tab" data-tab="wechat" data-i18n="微信扫码">微信扫码</button>
+    </div>
+
+    <div class="login-pane" id="pane-netease">
+      <div class="qr-wrap"><img id="qr-netease" alt="二维码" data-i18n-alt="二维码"><div class="qr-loading" id="qr-loading-netease" data-i18n="加载中…">加载中…</div></div>
+      <div class="login-status" id="status-netease" data-i18n="等待生成二维码…">等待生成二维码…</div>
+      <button class="btn btn-ghost btn-sm" onclick="startQrLogin('netease')" data-i18n="刷新二维码">刷新二维码</button>
+    </div>
+    <div class="login-pane hidden" id="pane-wechat">
+      <div class="qr-wrap"><img id="qr-wechat" alt="微信二维码" data-i18n-alt="微信二维码"><div class="qr-loading" id="qr-loading-wechat" data-i18n="加载中…">加载中…</div></div>
+      <div class="login-status" id="status-wechat" data-i18n="等待生成二维码…">等待生成二维码…</div>
+      <button class="btn btn-ghost btn-sm" onclick="startQrLogin('wechat')" data-i18n="刷新二维码">刷新二维码</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="confirmModal">
+  <div class="modal confirm-modal">
+    <h2 data-i18n="批量下载">批量下载</h2>
+    <p class="muted" id="confirmMessage"></p>
+    <div class="confirm-actions">
+      <button class="btn btn-ghost" onclick="closeConfirm(false)" data-i18n="取消">取消</button>
+      <button class="btn btn-primary" onclick="closeConfirm(true)" data-i18n="确定">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="player-bar" id="playerBar">
+  <div class="player-cover-wrap clickable" id="playerCoverWrap" onclick="openPlayerView()">
+    <img id="playerCover" class="player-cover" alt="">
+    <morph-icon class="player-cover-fallback" data-icon="audio-lines" data-size="20" data-stroke="1.8"></morph-icon>
+  </div>
+  <div class="player-info clickable" onclick="openPlayerView()">
+    <div id="playerTitle" class="player-title">未在播放</div>
+    <div class="player-meta-line"><span id="playerSource" class="source-badge hidden"></span><span id="playerArtist" class="player-artist">点击任意歌曲开始播放</span></div>
+  </div>
+  <div class="player-controls">
+    <button class="icon-btn" onclick="prevSong()" title="上一首" data-i18n-title="上一首"><morph-icon data-icon="skip-back" data-size="17" data-stroke="2"></morph-icon></button>
+    <button class="icon-btn play" id="playBtn" onclick="togglePlay()" title="播放/暂停" data-i18n-title="播放/暂停"><morph-icon id="playPauseMini" data-icon="play" data-size="18" data-stroke="2"></morph-icon></button>
+    <button class="icon-btn" onclick="nextSong()" title="下一首" data-i18n-title="下一首"><morph-icon data-icon="skip-forward" data-size="17" data-stroke="2"></morph-icon></button>
+  </div>
+  <div class="player-progress">
+    <span id="timeCur">0:00</span>
+    <input type="range" id="progressBar" min="0" max="100" value="0" step="0.1">
+    <span id="timeDur">0:00</span>
+  </div>
+  <div class="player-actions">
+    <button class="icon-btn fav-btn" id="playerFavBtn" onclick="toggleFavorite()" title="收藏（暂无播放歌曲）" aria-label="收藏（暂无播放歌曲）" aria-pressed="false" disabled><morph-icon id="playerFavIcon" data-icon="heart" data-size="17" data-stroke="2"></morph-icon></button>
+    <select id="playerQuality" class="select" title="播放音质" data-i18n-title="播放音质"></select>
+    <button class="btn btn-ghost btn-sm" onclick="openPlayerView()" data-i18n="播放页">播放页</button>
+    <button class="btn btn-primary btn-sm" onclick="playerDownload()" data-i18n="下载">下载</button>
+  </div>
+</div>
+
+<!-- FULL PLAYER VIEW -->
+<div class="play-view hidden" id="playView">
+  <div class="play-top">
+    <button class="play-icon-btn" onclick="closePlayerView()" title="返回" data-i18n-title="返回"><morph-icon data-icon="chevron-left" data-size="22" data-stroke="2"></morph-icon></button>
+    <div class="play-top-title" data-i18n="正在播放">正在播放</div>
+    <div class="play-top-actions">
+      <button class="play-pill-btn play-queue-btn" onclick="togglePlaylistPanel()" title="播放列表" data-i18n-title="播放列表"><morph-icon data-icon="list-music" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="播放列表">播放列表</span> <span id="playQueueCount">0</span></button>
+      <button class="play-pill-btn fav-pill-btn" id="playFavBtn" onclick="toggleFavorite()" title="收藏（暂无播放歌曲）" aria-label="收藏（暂无播放歌曲）" aria-pressed="false" disabled><morph-icon id="playFavIcon" data-icon="heart" data-size="15" data-stroke="1.9"></morph-icon><span class="fav-label" id="playFavText">收藏</span></button>
+      <button class="play-pill-btn play-download-btn" onclick="playerDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲"><morph-icon data-icon="download" data-size="15" data-stroke="1.9"></morph-icon><span class="dl-label" data-i18n="下载">下载</span></button>
+      <button class="play-icon-btn" onclick="closePlayerView()" title="收起" data-i18n-title="收起"><morph-icon data-icon="x" data-size="18" data-stroke="2"></morph-icon></button>
+    </div>
+  </div>
+  <div class="play-body">
+    <section class="play-main">
+      <div class="play-cover-wrap" id="playCoverWrap">
+        <img id="playCover" class="play-cover" alt="">
+        <div class="play-cover-fallback" id="playCoverFallback"><morph-icon data-icon="music-2" data-size="58" data-stroke="1.4"></morph-icon></div>
+      </div>
+      <div class="play-meta">
+        <div class="play-source" id="playSource" data-platform="">MusicHub</div>
+        <h2 class="play-song-title" id="playTitle">未在播放</h2>
+        <div class="play-song-artist" id="playArtist">点击任意歌曲开始播放</div>
+        <div class="play-song-album" id="playAlbum"></div>
+        <div class="play-actual-quality" id="playActualQuality">音质 —</div>
+      </div>
+    </section>
+    <section class="play-lyrics-wrap">
+      <div id="playLyrics" class="play-lyrics"><div class="play-lyrics-empty">暂无歌词</div></div>
+    </section>
+  </div>
+  <div class="play-controls">
+    <div class="play-progress-row">
+      <span id="playTimeCur">0:00</span>
+      <input type="range" id="playProgress" min="0" max="100" value="0" step="0.1">
+      <span id="playTimeDur">0:00</span>
+    </div>
+    <div class="play-control-row">
+      <div class="play-mode-box">
+        <span class="play-mode-label" data-i18n="播放顺序">播放顺序</span>
+        <button class="play-mode-btn" id="playModeBtn" onclick="cyclePlayOrder()" title="播放顺序：列表循环（点击切换）" aria-label="播放顺序：列表循环"><morph-icon id="playModeIcon" data-icon="repeat" data-size="17" data-stroke="2"></morph-icon><span class="play-mode-text" id="playModeText">列表循环</span></button>
+      </div>
+      <div class="play-transport">
+        <button class="play-ctrl" onclick="prevSong()" title="上一首" data-i18n-title="上一首"><morph-icon data-icon="skip-back" data-size="19" data-stroke="2"></morph-icon></button>
+        <button class="play-ctrl primary" id="playToggleBtn" onclick="togglePlay()" title="播放/暂停" data-i18n-title="播放/暂停"><morph-icon id="playPauseBig" data-icon="play" data-size="22" data-stroke="2.2"></morph-icon></button>
+        <button class="play-ctrl" onclick="nextSong()" title="下一首" data-i18n-title="下一首"><morph-icon data-icon="skip-forward" data-size="19" data-stroke="2"></morph-icon></button>
+      </div>
+      <div class="play-quality-box">
+        <span class="play-quality-label" data-i18n="播放音质">播放音质</span>
+        <select id="playQualitySelect" class="select play-quality-select" title="播放音质" data-i18n-title="播放音质"></select>
+      </div>
+    </div>
+  </div>
+  <aside class="play-queue-panel hidden" id="playQueuePanel">
+    <div class="play-queue-head">
+      <div><div class="play-queue-title" data-i18n="播放列表">播放列表</div><div class="play-queue-sub" id="playQueueSub">0 首</div></div>
+      <button class="play-icon-btn" onclick="togglePlaylistPanel(false)" title="关闭" data-i18n-title="关闭"><morph-icon data-icon="x" data-size="18" data-stroke="2"></morph-icon></button>
+    </div>
+    <div class="play-queue-list" id="playQueueList"></div>
+  </aside>
+</div>
+<audio id="audio"></audio>
+<div id="toast" class="toast hidden"></div>
+<script src="i18n.js"></script>
+<script src="vendor/icons.js"></script>
+<script type="module">
+  import { defineMorphIcon } from './vendor/morphicons/element.js';
+  import { setRegionLoader } from './vendor/morphicons/dom.js';
+  import * as region from './vendor/morphicons/region.js';
+  // Preload the fill-region normalizer so outline/filled heart morphs work offline.
+  setRegionLoader(async () => region);
+  defineMorphIcon();
+</script>
+<script src="app.js"></script>
+</body>
+</html>

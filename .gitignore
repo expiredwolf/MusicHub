@@ -1,0 +1,51 @@
+# Build artifacts
+/target/
+/gen/
+/build/
+*.pdb
+*.exp
+*.lib
+*.o
+*.obj
+
+# Packaging intermediates and large binary caches
+/packaging/cache/
+/packaging/nsis/
+/packaging/stage/
+/packaging/redist/
+/packaging/musichub_prng.dll
+/packaging/setup.generated.nsi
+
+# Local settings, credentials and private data (never commit)
+settings.json
+credential*.json
+*credential*.json
+session.bin
+qq_session.bin
+*.har
+*.cookies
+*.cookie
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+secrets/
+private/
+
+# Logs and local scratch files
+*.log
+*.tmp
+*.bak
+*.part
+scratch/
+notes/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,146 @@
+<p align="center">
+  <img src="icons/icon.png" width="112" alt="MusicHub icon">
+</p>
+
+<h1 align="center">MusicHub</h1>
+
+> **仅供学习，严禁商业化或推广**
+
+MusicHub 是一个基于 **Rust + Tauri 2 + WebView2** 的 Windows 桌面音乐客户端，将网易云音乐与 QQ 音乐作为对等平台接入：发现、搜索下载、我的音乐、账号、收藏、播放与歌词都支持双平台切换，界面默认单色风格，支持简体中文 / English。
+
+## 功能特性
+
+- **双平台账号**
+  - 网易云音乐：网易云 App 扫码 / 微信扫码。
+  - QQ 音乐：手机 QQ 扫码 / 微信扫码，或导入 `credential.json`。
+  - 账号页同时展示网易云音乐与 QQ 音乐账号信息与会员状态。
+- **发现 / 搜索下载 / 我的音乐**
+  - 三个页面顶部均可切换网易云音乐 / QQ 音乐。
+  - 每日推荐：网易云每日推荐与 QQ 音乐「每日30首」。
+  - 我喜欢的音乐与歌单按平台独立缓存，仅在启动、进入页面或手动刷新时请求。
+  - 搜索点播时播放列表仅包含当前歌曲。
+- **收藏与当前平台指示**
+  - 主界面底部播放栏与全屏播放页均有当前平台徽标与心形收藏按钮。
+  - 空心 = 未收藏，实心 = 已收藏，单击即可收藏 / 取消收藏并同步「我喜欢的音乐」。
+- **播放与歌词**
+  - 全屏播放页：左上大封面、左下歌曲信息、右侧歌词、底部进度条与控制按钮。
+  - 封面自动提取主题色并应用到播放页；其他界面保持单色极简。
+  - 播放顺序：随机 / 顺序 / 列表循环 / 单曲循环，图标由 morphicons 以 `snappy` 弹簧动画切换，选择会被记住。
+  - 歌词支持逐字高亮：网易云 YRC、QQ 音乐 QRC，缺失时回退 LRC。
+  - 接入 Windows 系统媒体控制（SMTC），支持系统媒体卡片与媒体键控制。
+- **下载**
+  - 音质为「最高标准」：拉取失败或无该音质时自动逐级降级重试。
+  - 音质统一显示为 `名称 位深度 采样率 格式`，例如 `Lossless 16bit 44.1kHz Flac`。
+  - 分平台设置：最高音质、写入元数据与封面、保存 `.lrc`、内嵌歌词、下载目录、命名模板（支持 `{title}` / `{artist}` 与 `%title%` / `%artist%`）。
+  - 下载任务页实时显示进度、速度、状态与保存路径。
+  - 批量下载前确认；磁盘空间不足时自动停止并清理 `.part` 文件；下载期间通过 Windows API 阻止休眠 / 关机。
+  - 下载目录无效时自动回退到上一个有效目录，再回退到默认目录并提示。
+- **默认下载目录**
+  - 网易云音乐：`%USERPROFILE%\Music\Music_Hub\Netease_Download`
+  - QQ 音乐：`%USERPROFILE%\Music\Music_Hub\QQ_Music_Download`
+  - 可分别修改，也可改为同一目录；旧版默认目录会在加载配置时自动迁移，自定义目录不会被覆盖。
+- **显示语言**
+  - 设置页可切换 **简体中文 / English**，立即生效并自动保存。
+- **Windows 兼容性**
+  - 支持 64 位 Windows 8.1 / 10 / 11（Windows 8.1 上 WebView2 Runtime 固定为最后受支持的 109 版本）。
+  - 提供独立运行版与 NSIS 安装包，安装包内置 WebView2 Runtime 离线安装程序。
+
+## 隐私与安全
+
+- 网易云音乐会话 Cookie 使用 **Windows DPAPI（`CryptProtectData`，绑定当前 Windows 用户）** 加密保存：
+  `%APPDATA%\MusicHub\session.bin`
+- QQ 音乐会话同样使用 DPAPI 加密保存：
+  `%APPDATA%\MusicHub\qq_session.bin`
+- 应用设置保存在 `%APPDATA%\MusicHub\settings.json`。
+- 本仓库不包含任何登录会话、Cookie、账号密码、凭证文件或用户配置；`.gitignore` 已排除相关本地文件。
+- 所有网络请求由 Rust 侧通过 HTTPS 发往对应平台的官方接口，WebView UI 不直接持有登录凭证。
+- 使用系统 WebView2，不打包 Electron。
+
+## 构建
+
+需要 Rust（GNU 或 MSVC 工具链均可）、MinGW gcc / windres（GNU 工具链）以及 WebView2 Runtime（Windows 11 一般已自带）。
+
+> Windows GNU 工具链下，`windres` 可能不支持含空格的路径；如遇问题可用 `subst` 映射一个无空格盘符。
+
+```powershell
+# 方式一：使用构建脚本，产物位于 target\release\musichub.exe
+.\build.ps1
+
+# 方式二：手动构建（示例路径可按需替换）
+subst X: "C:\dev\MusicHub"
+$env:Path = "$env:USERPROFILE\.cargo\bin;C:\MinGW64\bin;$env:Path"
+Set-Location X:\
+cargo build --release
+```
+
+开发时可直接运行：
+
+```powershell
+cargo run
+```
+
+## 打包说明
+
+打包脚本位于 `packaging/`：
+
+- `package.ps1`：生成桌面「独立运行版」文件夹与 NSIS 安装包。
+- `setup.nsi.in`：NSIS 安装脚本模板（包含系统版本检测、WebView2 离线安装、快捷方式与卸载信息）。
+- `patch_prng.py` + `prng_shim.c`：为 Windows 8.1 替换 `ProcessPrng` 导入，改用 `RtlGenRandom`。
+- `redist/ucrt/x64`、`cache/`、`nsis/` 为本地打包依赖与缓存，不提交到仓库：
+  - `packaging/redist/ucrt/x64/`：Microsoft 可再分发 UCRT 文件（`ucrtbase.dll` 与 `api-ms-win-crt-*.dll`）。
+  - `packaging/cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe`：WebView2 离线安装程序。
+  - `packaging/nsis/nsis-3.10/`：NSIS 3.10 解压目录。
+
+打包需要 PATH 中可用的 `gcc`、`python` 与上述本地依赖。版本号以 `Cargo.toml` 为唯一来源，显示格式为 `v x.x.xx`，安装包文件名、Windows 版本资源与卸载信息会自动同步。
+
+## 目录结构
+
+```text
+MusicHub/
+├─ src/
+│  ├─ main.rs     # Tauri 命令、窗口、下载、磁盘检查、电源阻止、SMTC、安装包设置
+│  ├─ netease.rs  # 网易云 eapi / weapi：扫码登录、账号、歌单、收藏、播放链接、歌词
+│  ├─ qqmusic.rs  # QQ 音乐协议：登录、账号、歌单、收藏、每日推荐、播放链接、歌词
+│  ├─ lyrics.rs   # YRC / QRC / LRC 歌词解析
+│  ├─ qrc.rs      # QQ QRC 解密
+│  ├─ crypto.rs   # eapi AES-ECB、weapi 双层 AES-CBC + RSA
+│  ├─ store.rs    # Windows DPAPI 加密会话存储
+│  └─ tagger.rs   # Lofty 写入标签、封面与歌词
+├─ dist/          # Web UI：HTML / CSS / JS、i18n、vendored morphicons 与图标数据
+├─ icons/         # MusicHub 应用图标与安装程序图标
+├─ packaging/     # NSIS 打包脚本与本地打包依赖（大文件已忽略）
+├─ capabilities/  # Tauri 2 权限配置
+├─ tauri.conf.json
+├─ Cargo.toml
+├─ LICENSE
+└─ THIRD_PARTY_NOTICES.md
+```
+
+## 说明
+
+- 网易云部分接口可能触发官方风控，遇到限制请优先使用 App 扫码或微信扫码。
+- 平台接口仅在启动、进入相关页面或手动刷新时请求，避免频繁调用。
+- 本项目按 `v x.x.xx` 规则迭代版本，每个迭代版本号末位递增。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+## 鸣谢
+
+感谢以下开源项目、工具与内容（完整第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）：
+
+- **Tauri 2 / wry / tao / webview2-com** — 桌面应用框架、窗口与 WebView2 绑定。
+- **Rust / Tokio / reqwest / serde / Lofty** — 编程语言、异步运行时、网络与音频元数据写入。
+- **windows-rs / windows-sys** — Windows API、WinRT、SMTC 与电源管理绑定。
+- **Lucide Icons**（ISC）— 界面图标数据。
+- **Morphicons**（MIT，https://www.morphicons.com/ ）— 图标形变与 `snappy` 弹簧动画。
+- **qrcode、rand、regex、chrono、aes、md-5、base64、hex、num-bigint、num-traits、flate2、futures-util、embed-resource** 等 Rust 生态 crate。
+- **NSIS** — Windows 安装包制作工具。
+- **Microsoft Edge WebView2 Runtime / Universal CRT** — Windows WebView2 运行时与通用 C 运行库。
+- **NeteaseCloudMusicApi、QQMusicApi（luren-dc / jsososo 等）、simple-music、whatsqqmusic 文档** — 仅作为公开协议与接口行为研究参考，未包含其源代码。
+- **网易云音乐、QQ 音乐** — 平台接口、曲库与内容版权归各平台及其权利人所有；本项目不附带、不存储、不分发任何音乐、封面或歌词内容。
+
+---
+
+**仅供学习，严禁商业化或推广。**

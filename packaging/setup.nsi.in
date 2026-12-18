@@ -1,0 +1,136 @@
+Unicode true
+!include "MUI2.nsh"
+!include "x64.nsh"
+!include "LogicLib.nsh"
+
+!define APPNAME "MusicHub"
+!define VERSION "{{VERSION_DISPLAY}}"
+!define PUBLISHER "MusicHub"
+!define EXENAME "MusicHub.exe"
+!define STAGE "{{STAGE}}"
+!define OUTFILE "{{OUTFILE}}"
+!define ICON "{{ICON}}"
+
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
+
+Name "${APPNAME} ${VERSION}"
+OutFile "${OUTFILE}"
+InstallDir "$LOCALAPPDATA\Programs\MusicHub"
+InstallDirRegKey HKCU "Software\MusicHub" "InstallDir"
+RequestExecutionLevel user
+Icon "${ICON}"
+UninstallIcon "${ICON}"
+SetCompressor /SOLID zlib
+ShowInstDetails show
+ShowUnInstDetails show
+BrandingText "MusicHub"
+
+VIProductVersion "{{VERSION4}}"
+VIAddVersionKey /LANG=2052 "ProductName" "MusicHub"
+VIAddVersionKey /LANG=2052 "CompanyName" "MusicHub"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) 2026 MusicHub"
+VIAddVersionKey /LANG=2052 "FileDescription" "MusicHub 安装程序"
+VIAddVersionKey /LANG=2052 "FileVersion" "{{VERSION_DISPLAY}}"
+VIAddVersionKey /LANG=2052 "ProductVersion" "{{VERSION_DISPLAY}}"
+
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXENAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "运行 MusicHub"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "MusicHub 需要 64 位 Windows 8.1 / 10 / 11。"
+    Abort
+  ${EndIf}
+  ; OS check without relying on GetVersionEx manifests:
+  ; - Windows 8.1 reports CurrentVersion = 6.3
+  ; - Windows 10/11 report CurrentMajorVersionNumber = 10
+  ; - Windows 8 RTM reports 6.2 and has no supported WebView2 Runtime
+  StrCpy $0 "0"
+  ReadRegDWORD $0 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentMajorVersionNumber"
+  ReadRegStr $1 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentVersion"
+  StrCmp $1 "6.3" os_ok
+  IntCmp $0 10 os_ok os_ok os_block
+os_block:
+  MessageBox MB_ICONSTOP "MusicHub 需要 Windows 8.1 或更高版本（64 位）。$\r$\n$\r$\nWindows 8 原版已停止支持且没有可用的 Microsoft Edge WebView2 运行时，请先升级到 Windows 8.1 / 10 / 11。"
+  Abort
+os_ok:
+FunctionEnd
+
+!macro CheckWebView2Key ROOT KEY
+  ReadRegStr $0 ${ROOT} "${KEY}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 "1"
+  ${EndIf}
+!macroend
+
+Section "MusicHub" SecMain
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  SetOverwrite on
+  File /r "${STAGE}\*.*"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Install Microsoft Edge WebView2 Runtime when missing.
+  StrCpy $1 "0"
+  !insertmacro CheckWebView2Key HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  !insertmacro CheckWebView2Key HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  !insertmacro CheckWebView2Key HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  ${If} $1 != "1"
+    DetailPrint "正在安装 Microsoft Edge WebView2 Runtime..."
+    ExecWait '"$INSTDIR\MicrosoftEdgeWebView2RuntimeInstallerX64.exe" /silent /install' $2
+    DetailPrint "WebView2 安装程序返回码: $2"
+    StrCpy $1 "0"
+    !insertmacro CheckWebView2Key HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    !insertmacro CheckWebView2Key HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    !insertmacro CheckWebView2Key HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    ${If} $1 != "1"
+      MessageBox MB_ICONEXCLAMATION "Microsoft Edge WebView2 Runtime 未能自动安装（返回码 $2）。$\r$\n请检查系统更新后重新运行安装程序，或手动安装目录中的 MicrosoftEdgeWebView2RuntimeInstallerX64.exe。"
+    ${EndIf}
+  ${Else}
+    DetailPrint "已检测到 Microsoft Edge WebView2 Runtime，跳过安装。"
+  ${EndIf}
+  Delete "$INSTDIR\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+
+  WriteRegStr HKCU "Software\MusicHub" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayName" "MusicHub"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayIcon" "$INSTDIR\${EXENAME},0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "NoRepair" 1
+
+  SetShellVarContext current
+  CreateShortCut "$SMPROGRAMS\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
+  CreateShortCut "$DESKTOP\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  Delete "$DESKTOP\MusicHub.lnk"
+  Delete "$SMPROGRAMS\MusicHub.lnk"
+  Delete "$INSTDIR\MusicHub.exe"
+  Delete "$INSTDIR\WebView2Loader.dll"
+  Delete "$INSTDIR\musichub_prng.dll"
+  Delete "$INSTDIR\api-ms-win-crt-*.dll"
+  Delete "$INSTDIR\ucrtbase.dll"
+  Delete "$INSTDIR\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+  Delete "$INSTDIR\使用说明.txt"
+  Delete "$INSTDIR\兼容性说明.txt"
+  Delete "$INSTDIR\启动 MusicHub.bat"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub"
+  DeleteRegKey HKCU "Software\MusicHub"
+SectionEnd
