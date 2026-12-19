@@ -33,9 +33,9 @@
       <div class="mini-card" id="sidebarAccount">
         <div class="mini-label" data-i18n="当前账号">当前账号</div>
         <div class="mini-name" id="sidebarName">未登录</div>
-        <button class="btn btn-primary btn-sm" id="sidebarLoginBtn">扫码登录</button>
+        <button class="btn btn-primary btn-sm btn-with-icon" id="sidebarLoginBtn"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>扫码登录</span></button>
       </div>
-      <div class="version" id="appVersion">v1.0.31 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.32 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -58,8 +58,8 @@
           <h2 data-i18n-html="把喜欢的音乐，<br><span class=&quot;grad-text&quot;>留在自己的设备里。</span>">把喜欢的音乐，<br><span class="grad-text">留在自己的设备里。</span></h2>
           <p data-i18n="搜索网易云音乐与 QQ 音乐曲库、解析歌曲链接，按设置中的最高音质自动降级下载，并将封面、歌词与元数据完整写入音频文件。">搜索网易云音乐与 QQ 音乐曲库、解析歌曲链接，按设置中的最高音质自动降级下载，并将封面、歌词与元数据完整写入音频文件。</p>
           <div class="hero-actions">
-            <button class="btn btn-primary" onclick="openLogin('netease')" data-i18n="登录网易云账号">登录网易云账号</button>
-            <button class="btn btn-ghost" onclick="switchView('account')" data-i18n="登录 QQ 音乐">登录 QQ 音乐</button>
+            <button class="btn btn-primary btn-with-icon" onclick="openLogin('netease')"><morph-icon data-icon="qr-code" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="登录网易云账号">登录网易云账号</span></button>
+            <button class="btn btn-ghost btn-with-icon" onclick="switchView('account')"><morph-icon data-icon="user-round" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="登录 QQ 音乐">登录 QQ 音乐</span></button>
           </div>
         </div>
         <div class="hero-art">
@@ -260,7 +260,7 @@
       <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
       <div class="login-status" id="settingsStatus"></div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.31</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.32</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -286,19 +286,19 @@
     <h2 data-i18n="登录网易云音乐">登录网易云音乐</h2>
     <p class="muted" data-i18n="Cookie 经 Windows DPAPI 加密后保存在本机，不会上传到任何第三方。">Cookie 经 Windows DPAPI 加密后保存在本机，不会上传到任何第三方。</p>
     <div class="tabs" id="loginTabs">
-      <button class="tab active" data-tab="netease" data-i18n="网易云 App 扫码">网易云 App 扫码</button>
-      <button class="tab" data-tab="wechat" data-i18n="微信扫码">微信扫码</button>
+      <button class="tab active" data-tab="netease"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span data-i18n="网易云 App 扫码">网易云 App 扫码</span></button>
+      <button class="tab" data-tab="wechat"><morph-icon data-icon="message-circle" data-size="14" data-stroke="1.9"></morph-icon><span data-i18n="微信扫码">微信扫码</span></button>
     </div>
 
     <div class="login-pane" id="pane-netease">
       <div class="qr-wrap"><img id="qr-netease" alt="二维码" data-i18n-alt="二维码"><div class="qr-loading" id="qr-loading-netease" data-i18n="加载中…">加载中…</div></div>
       <div class="login-status" id="status-netease" data-i18n="等待生成二维码…">等待生成二维码…</div>
-      <button class="btn btn-ghost btn-sm" onclick="startQrLogin('netease')" data-i18n="刷新二维码">刷新二维码</button>
+      <button class="btn btn-ghost btn-sm btn-with-icon" onclick="startQrLogin('netease')"><morph-icon data-icon="refresh-cw" data-size="14" data-stroke="2"></morph-icon><span data-i18n="刷新二维码">刷新二维码</span></button>
     </div>
     <div class="login-pane hidden" id="pane-wechat">
       <div class="qr-wrap"><img id="qr-wechat" alt="微信二维码" data-i18n-alt="微信二维码"><div class="qr-loading" id="qr-loading-wechat" data-i18n="加载中…">加载中…</div></div>
       <div class="login-status" id="status-wechat" data-i18n="等待生成二维码…">等待生成二维码…</div>
-      <button class="btn btn-ghost btn-sm" onclick="startQrLogin('wechat')" data-i18n="刷新二维码">刷新二维码</button>
+      <button class="btn btn-ghost btn-sm btn-with-icon" onclick="startQrLogin('wechat')"><morph-icon data-icon="refresh-cw" data-size="14" data-stroke="2"></morph-icon><span data-i18n="刷新二维码">刷新二维码</span></button>
     </div>
   </div>
 </div>
@@ -332,6 +332,22 @@
     <div class="confirm-actions">
       <button class="btn btn-ghost" onclick="closeConfirm(false)" data-i18n="取消">取消</button>
       <button class="btn btn-primary" onclick="closeConfirm(true)" data-i18n="确定">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="cookieExportModal">
+  <div class="modal confirm-modal warn-modal cookie-warn-modal" role="dialog" aria-modal="true" aria-labelledby="cookieExportTitle">
+    <h2 id="cookieExportTitle"><morph-icon data-icon="shield-alert" data-size="22" data-stroke="2"></morph-icon><span data-i18n="导出 Cookie 组前请确认">导出 Cookie 组前请确认</span></h2>
+    <p class="muted" data-i18n="即将导出的 Cookie 组文件包含当前账号的登录凭证（明文 Cookie）。任何人获得该文件后，都可以登录并访问你的账号。">即将导出的 Cookie 组文件包含当前账号的登录凭证（明文 Cookie）。任何人获得该文件后，都可以登录并访问你的账号。</p>
+    <div class="cookie-warn-platforms"><morph-icon data-icon="cookie" data-size="16" data-stroke="1.9"></morph-icon><span id="cookieExportPlatforms"></span></div>
+    <ul class="cookie-warn-points">
+      <li><morph-icon data-icon="shield-alert" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="仅保存到你信任的位置，不要通过聊天、邮件或网盘分享该文件。">仅保存到你信任的位置，不要通过聊天、邮件或网盘分享该文件。</span></li>
+      <li><morph-icon data-icon="shield-alert" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="使用完毕后请及时删除该文件；导入完成后建议删除临时文件。">使用完毕后请及时删除该文件；导入完成后建议删除临时文件。</span></li>
+    </ul>
+    <div class="confirm-actions">
+      <button class="btn btn-ghost btn-with-icon" onclick="closeCookieExport(false)"><morph-icon data-icon="x" data-size="15" data-stroke="2"></morph-icon><span data-i18n="取消">取消</span></button>
+      <button class="btn btn-danger btn-with-icon" id="cookieExportConfirm" onclick="closeCookieExport(true)"><morph-icon data-icon="export" data-size="15" data-stroke="2"></morph-icon><span data-i18n="我已了解风险，继续导出">我已了解风险，继续导出</span></button>
     </div>
   </div>
 </div>

@@ -156,7 +156,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.31');
+  const display = formatAppVersion(v || '1.0.32');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -739,8 +739,8 @@ function defaultHeroHtml() {
       <h2>${tr('把喜欢的音乐，<br><span class="grad-text">留在自己的设备里。</span>')}</h2>
       <p>${esc(tr('搜索网易云音乐与 QQ 音乐曲库、解析歌曲链接，按设置中的最高音质自动降级下载，并将封面、歌词与元数据完整写入音频文件。'))}</p>
       <div class="hero-actions">
-        <button class="btn btn-primary" onclick="openLogin('netease')">${tr('登录网易云账号')}</button>
-        <button class="btn btn-ghost" onclick="switchView('account')">${tr('登录 QQ 音乐')}</button>
+        <button class="btn btn-primary btn-with-icon" onclick="openLogin('netease')"><morph-icon data-icon="qr-code" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('登录网易云账号')}</span></button>
+        <button class="btn btn-ghost btn-with-icon" onclick="switchView('account')"><morph-icon data-icon="user-round" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('登录 QQ 音乐')}</span></button>
       </div>
     </div>
     <div class="hero-art">
@@ -753,7 +753,10 @@ function renderAccountArea() {
   const a = state.account, q = state.qq;
   const names = [a && a.nickname, q && (q.nickname || tr('QQ 音乐用户'))].filter(Boolean);
   $('sidebarName').textContent = names.length ? names.join(' / ') : tr('未登录');
-  $('sidebarLoginBtn').textContent = names.length ? tr('查看账号') : tr('扫码登录');
+  const loginBtn = $('sidebarLoginBtn');
+  loginBtn.innerHTML = `<morph-icon data-icon="${names.length ? 'user-round' : 'qr-code'}" data-size="14" data-stroke="1.9"></morph-icon><span>${esc(names.length ? tr('查看账号') : tr('扫码登录'))}</span>`;
+  loginBtn.classList.add('btn-with-icon');
+  initMorphIcons(loginBtn);
   const parts = [];
   if (a) parts.push(`${a.nickname} · ${tr('网易云 VIP')}${a.vip_level || 0}`);
   if (q) parts.push(`${q.nickname || tr('QQ 音乐用户')} · ${q.vip && Number(q.vip.svip) ? 'SVIP' : 'VIP'}${q.vip ? (q.vip.level || '') : ''}`);
@@ -765,14 +768,14 @@ function renderAccountArea() {
       <div class="pill">${a.vip_type > 0 ? `VIP ${a.vip_level || ''} · ${tr('有效期至 {date}', { date: fmtDate(a.vip_expire) })}` : tr('已登录')}</div>
       <h2>${tr('你好，')}<span class="grad-text">${esc(a.nickname)}</span></h2>
       <p>${esc(a.signature || tr('今天想听点什么？从每日推荐开始，或者直接搜索想收藏的歌曲。'))}</p>
-      <div class="hero-actions"><button class="btn btn-primary" onclick="switchView('search')">${tr('搜索歌曲')}</button><button class="btn btn-ghost" onclick="switchView('library')">${tr('我的音乐')}</button></div>
+      <div class="hero-actions"><button class="btn btn-primary btn-with-icon" onclick="switchView('search')"><morph-icon data-icon="search" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('搜索歌曲')}</span></button><button class="btn btn-ghost btn-with-icon" onclick="switchView('library')"><morph-icon data-icon="heart" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('我的音乐')}</span></button></div>
     </div><div class="hero-art"><div class="disc"></div><morph-icon class="note n1" data-icon="music-2" data-size="26" data-stroke="1.8"></morph-icon><morph-icon class="note n2" data-icon="audio-lines" data-size="26" data-stroke="1.8"></morph-icon><morph-icon class="note n3" data-icon="music-2" data-size="20" data-stroke="1.8"></morph-icon></div>`;
   } else if (q) {
     hero.innerHTML = `<div class="hero-copy">
       <div class="pill">${tr('QQ 音乐已登录')}${q.vip ? ` · ${q.vip.svip && Number(q.vip.svip) ? 'SVIP' : 'VIP'} ${q.vip.level || ''} · ${tr('有效期至 {date}', { date: q.vip.overdate || tr('未知') })}` : ''}</div>
       <h2>${tr('你好，')}<span class="grad-text">${esc(q.nickname || tr('QQ 音乐用户'))}</span></h2>
       <p>${esc(tr('发现、搜索下载与我的音乐都已支持 QQ 音乐，可在各页面顶部的平台切换中切换平台。'))}</p>
-      <div class="hero-actions"><button class="btn btn-primary" onclick="switchView('search')">${tr('搜索歌曲')}</button><button class="btn btn-ghost" onclick="switchView('library')">${tr('我的音乐')}</button></div>
+      <div class="hero-actions"><button class="btn btn-primary btn-with-icon" onclick="switchView('search')"><morph-icon data-icon="search" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('搜索歌曲')}</span></button><button class="btn btn-ghost btn-with-icon" onclick="switchView('library')"><morph-icon data-icon="heart" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('我的音乐')}</span></button></div>
     </div><div class="hero-art"><div class="disc"></div><morph-icon class="note n1" data-icon="music-2" data-size="26" data-stroke="1.8"></morph-icon><morph-icon class="note n2" data-icon="audio-lines" data-size="26" data-stroke="1.8"></morph-icon><morph-icon class="note n3" data-icon="music-2" data-size="20" data-stroke="1.8"></morph-icon></div>`;
   } else {
     hero.innerHTML = defaultHeroHtml();
@@ -790,28 +793,28 @@ function renderAccountView() {
       <p class="account-sign">${esc(a.signature || tr('这个人很懒，什么都没有写'))}</p>
       <div class="song-meta">${tr('网易云音乐 · UID {uid} · 会员到期 {date}', { uid: a.uid, date: fmtDate(a.vip_expire) })}</div>
     </div>
-    <button class="btn btn-ghost" onclick="doLogout()">${tr('退出网易云')}</button>
+    <button class="btn btn-ghost btn-with-icon" onclick="doLogout()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出网易云')}</span></button>
   </div>
   <div class="stats">
     <div class="stat"><b>${a.level ?? '-'}</b><span>${tr('网易云等级')}</span></div>
     <div class="stat"><b>${a.follows ?? 0}</b><span>${tr('关注')}</span></div>
     <div class="stat"><b>${a.followeds ?? 0}</b><span>${tr('粉丝')}</span></div>
     <div class="stat"><b>${a.vip_level || 0}</b><span>${tr('黑胶 VIP 等级')}</span></div>
-  </div>` : `<div class="login-prompt"><p class="muted">${esc(tr('尚未登录网易云音乐，支持网易云 App 扫码或微信扫码。'))}</p><button class="btn btn-primary" onclick="openLogin('netease')">${tr('网易云扫码登录')}</button></div>`;
+  </div>` : `<div class="login-prompt"><p class="muted">${esc(tr('尚未登录网易云音乐，支持网易云 App 扫码或微信扫码。'))}</p><div class="search-row" style="flex-wrap:wrap"><button class="btn btn-primary btn-sm btn-with-icon" onclick="openLogin('netease')"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('网易云扫码登录')}</span></button><button class="btn btn-primary btn-sm btn-with-icon" onclick="openLogin('wechat')"><morph-icon data-icon="message-circle" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('微信扫码登录')}</span></button></div></div>`;
   const qqLogin = `<div class="qq-login-box">
     <div class="search-row" style="margin-bottom:12px;flex-wrap:wrap">
-      <button class="btn btn-primary btn-sm" onclick="qqQrLogin('qq')">${tr('QQ 扫码登录')}</button>
-      <button class="btn btn-primary btn-sm" onclick="qqQrLogin('wx')">${tr('微信扫码登录')}</button>
+      <button class="btn btn-primary btn-sm btn-with-icon" onclick="qqQrLogin('qq')"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('QQ 扫码登录')}</span></button>
+      <button class="btn btn-primary btn-sm btn-with-icon" onclick="qqQrLogin('wx')"><morph-icon data-icon="message-circle" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('微信扫码登录')}</span></button>
     </div>
     <div id="qqQrPanel" class="hidden" style="text-align:center">
       <div class="qr-wrap"><img id="qqQrImg" alt="${esc(tr('QQ 登录二维码'))}"><div class="qr-loading hidden" id="qqQrLoading">${tr('加载中…')}</div></div>
       <div class="login-status" id="qqQrStatus"></div>
-      <button class="btn btn-ghost btn-sm" onclick="qqRefreshQr()">${tr('刷新二维码')}</button>
+      <button class="btn btn-ghost btn-sm btn-with-icon" onclick="qqRefreshQr()"><morph-icon data-icon="refresh-cw" data-size="14" data-stroke="2"></morph-icon><span>${tr('刷新二维码')}</span></button>
     </div>
     <details class="cred-import">
-      <summary class="muted small">${esc(tr('或导入 QQMusicapi 的 credential.json（备用）'))}</summary>
+      <summary class="muted small"><morph-icon data-icon="file-input" data-size="14" data-stroke="1.9"></morph-icon> <span>${esc(tr('或导入 QQMusicapi 的 credential.json（备用）'))}</span></summary>
       <textarea id="qqCredInput" class="input" style="width:100%;height:78px;resize:vertical;margin-top:8px" placeholder="${esc(tr('粘贴 credential.json 完整内容…'))}"></textarea>
-      <div class="login-actions"><button class="btn btn-primary btn-sm" onclick="qqImport()">${tr('导入凭证并登录')}</button></div>
+      <div class="login-actions"><button class="btn btn-primary btn-sm btn-with-icon" onclick="qqImport()"><morph-icon data-icon="file-input" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('导入凭证并登录')}</span></button></div>
       <div class="login-status" id="qqImportStatus"></div>
     </details>
   </div>`;
@@ -825,19 +828,100 @@ function renderAccountView() {
       <p class="account-sign">${tr('QQ 音乐账号 · UID {uid}', { uid: q.musicid })}</p>
       <div class="song-meta">${tr('会员到期 {date}', { date: q.vip ? q.vip.overdate : tr('未知') })}</div>
     </div>
-    <button class="btn btn-ghost" onclick="qqLogout()">${tr('退出 QQ 音乐')}</button>
+    <button class="btn btn-ghost btn-with-icon" onclick="qqLogout()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出 QQ 音乐')}</span></button>
   </div>
   <div class="stats">
     <div class="stat"><b>${q.vip && Number(q.vip.svip) ? 'SVIP' : 'VIP'}</b><span>${tr('会员类型')}</span></div>
     <div class="stat"><b>${q.vip ? (q.vip.level ?? '-') : '-'}</b><span>${tr('会员等级')}</span></div>
     <div class="stat"><b>${q.vip ? esc(q.vip.overdate || '-') : '-'}</b><span>${tr('到期时间')}</span></div>
   </div>` : `<div class="login-prompt"><p class="muted">${esc(tr('尚未登录 QQ 音乐，支持手机 QQ 扫码、微信扫码或导入凭证。'))}</p>${qqLogin}</div>`;
+  const canExport = !!(a || q);
+  const exportTitle = canExport ? '' : ` title="${esc(tr('请先登录至少一个账号'))}"`;
+  const cookiePanel = `<div class="panel cookie-panel">
+    <div class="cookie-panel-copy">
+      <div class="section-head compact"><div><h2><morph-icon data-icon="cookie" data-size="18" data-stroke="1.9"></morph-icon><span>${tr('Cookie 组')}</span></h2><p class="muted">${esc(tr('在已登录的账号页面导出包含登录凭证的 Cookie 组文件，可在其他未登录的 MusicHub 中导入使用。'))}</p></div></div>
+      <div class="cookie-panel-note"><morph-icon data-icon="shield-alert" data-size="14" data-stroke="1.9"></morph-icon><span>${esc(tr('导出文件包含明文凭证，请勿分享或上传到公共位置。'))}</span></div>
+    </div>
+    <div class="cookie-panel-actions">
+      <button class="btn btn-primary btn-with-icon" onclick="openCookieExportWarn()" ${canExport ? '' : 'disabled'}${exportTitle}><morph-icon data-icon="export" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('导出 Cookie 组')}</span></button>
+      <button class="btn btn-ghost btn-with-icon" onclick="importCookieBundle()"><morph-icon data-icon="cookie" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('导入 Cookie 组')}</span></button>
+    </div>
+  </div>`;
   el.className = '';
   el.innerHTML = `<div class="two-col">
     <div class="panel"><div class="section-head compact"><div><h2>${tr('网易云音乐')}</h2><p class="muted">${tr('账号与会员信息')}</p></div></div>${ne}</div>
     <div class="panel"><div class="section-head compact"><div><h2>${tr('QQ 音乐')}</h2><p class="muted">${tr('账号与会员信息')}</p></div></div>${qq}</div>
   </div>
-  <div class="song-meta" style="margin-top:16px">${esc(tr('两个平台的登录凭证均使用 Windows DPAPI 加密保存于 %APPDATA%\\MusicHub，不保存明文 Cookie 或密码。'))}</div>`;
+  ${cookiePanel}
+  <div class="account-footnote song-meta"><morph-icon data-icon="shield-check" data-size="14" data-stroke="1.9"></morph-icon><span>${esc(tr('两个平台的登录凭证均使用 Windows DPAPI 加密保存于 %APPDATA%\\MusicHub，不保存明文 Cookie 或密码。'))}</span></div>`;
+  initMorphIcons(el);
+}
+
+// ==================== Cookie bundle import / export ====================
+let cookieBusy = false;
+function cookiePlatformName(platform) {
+  if (platform === 'qq') return tr('QQ 音乐');
+  if (platform === 'netease') return tr('网易云音乐');
+  return '';
+}
+function openCookieExportWarn() {
+  if (cookieBusy) return;
+  const names = [];
+  if (state.account) names.push(tr('网易云音乐'));
+  if (state.qq) names.push(tr('QQ 音乐'));
+  if (!names.length) { toast(tr('请先登录至少一个账号'), 'err'); return; }
+  const sep = state.language === 'en' ? ', ' : '、';
+  $('cookieExportPlatforms').textContent = tr('将导出：{platforms}', { platforms: names.join(sep) });
+  $('cookieExportModal').classList.remove('hidden');
+}
+function closeCookieExport(ok) {
+  $('cookieExportModal').classList.add('hidden');
+  if (ok) exportCookieBundle();
+}
+async function exportCookieBundle() {
+  if (cookieBusy) return;
+  cookieBusy = true;
+  try {
+    const res = await invoke('export_cookie_bundle');
+    if (res && res.saved) toast(tr('Cookie 组已导出：{path}', { path: res.path }), 'ok');
+  } catch (e) {
+    toast(tr('Cookie 组导出失败：{err}', { err: String(e) }), 'err');
+  } finally {
+    cookieBusy = false;
+  }
+  if (state.view === 'account') renderAccountView();
+}
+async function importCookieBundle() {
+  if (cookieBusy) return;
+  cookieBusy = true;
+  try {
+    const res = await invoke('import_cookie_bundle');
+    if (!res || res.cancelled) return;
+    const sep = state.language === 'en' ? ', ' : '、';
+    const okNames = (res.platforms || []).map(cookiePlatformName).filter(Boolean);
+    const failed = res.failed || [];
+    if (okNames.length) {
+      state.qq = null;
+      state.qqLoaded = false;
+      await refreshSession();
+      await qqRefresh(true);
+      prefetchLibraries();
+      if (failed.length) {
+        const failNames = failed.map(f => cookiePlatformName(f.platform)).filter(Boolean).join(sep);
+        toast(tr('已导入：{ok}；未导入：{failed}', { ok: okNames.join(sep), failed: failNames || tr('部分账号') }), 'err');
+      } else {
+        toast(tr('已导入 Cookie 组：{platforms}', { platforms: okNames.join(sep) }), 'ok');
+      }
+    } else if (failed.length) {
+      const detail = failed.map(f => `${cookiePlatformName(f.platform)}：${f.error || tr('导入失败')}`).join(' ; ');
+      toast(tr('Cookie 组导入失败：{err}', { err: detail }), 'err');
+    }
+  } catch (e) {
+    toast(tr('Cookie 组导入失败：{err}', { err: String(e) }), 'err');
+  } finally {
+    cookieBusy = false;
+  }
+  if (state.view === 'account') renderAccountView();
 }
 
 async function doLogout() {
@@ -3637,6 +3721,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   document.querySelectorAll('#loginTabs .tab').forEach(b => b.addEventListener('click', () => switchLoginTab(b.dataset.tab)));
   $('loginModal').addEventListener('click', (e) => { if (e.target.id === 'loginModal') closeLogin(); });
   $('confirmModal').addEventListener('click', (e) => { if (e.target.id === 'confirmModal') closeConfirm(false); });
+  $('cookieExportModal').addEventListener('click', (e) => { if (e.target.id === 'cookieExportModal') closeCookieExport(false); });
   $('searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
   window.addEventListener('wheel', onPlayerLyricWheel, { passive: false });
   const bindLibraryScroll = (id, key) => {
@@ -3771,6 +3856,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (!e.repeat) toggleFullscreen();
       return;
     }
+    if (e.key === 'Escape' && !$('cookieExportModal').classList.contains('hidden')) { closeCookieExport(false); return; }
     if (e.key === 'Escape' && !$('closeWarnModal').classList.contains('hidden')) { cancelCloseWarning(); return; }
     if (e.key === 'Escape' && state.coverFlow && state.coverFlow.open) { closeCoverFlow(); return; }
     if (e.key === 'Escape' && !$('playView').classList.contains('hidden')) { closePlayerView(); return; }

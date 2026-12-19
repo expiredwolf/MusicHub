@@ -1579,6 +1579,298 @@ fn merge_bilingual(orig: &str, trans: &str) -> String {
     out.join("\n")
 }
 
+// ==================== Cookie bundle import / export ====================
+
+const COOKIE_BUNDLE_FORMAT: &str = "musichub-cookie-bundle";
+const COOKIE_BUNDLE_VERSION: u32 = 1;
+const COOKIE_BUNDLE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CookieBundle {
+    format: String,
+    version: u32,
+    #[serde(default)]
+    exported_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    netease: Option<CookieBundleNetease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qq: Option<CookieBundleQq>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CookieBundleNetease {
+    cookie: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CookieBundleQq {
+    credential: Value,
+}
+
+enum CookieDialogMode {
+    Open,
+    Save(String),
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn main_window_owner_raw(app: &AppHandle) -> Option<isize> {
+    let window = app.get_webview_window("main")?;
+    window.hwnd().ok().map(|h| h.0 as isize)
+}
+
+/// Run a native file dialog on its own STA thread so it never interferes with
+/// Tauri/WebView2's COM apartment on the main UI thread.
+fn run_sta_dialog<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let should_uninit = init.is_ok();
+        let result = f();
+        if should_uninit {
+            unsafe { CoUninitialize(); }
+        }
+        result
+    })
+    .join()
+    .map_err(|_| "文件对话框线程异常".to_string())?
+}
+
+/// Show the modern Windows Explorer-style File Open/Save dialog.
+fn show_cookie_file_dialog(owner_raw: Option<isize>, mode: CookieDialogMode) -> Result<Option<String>, String> {
+    use windows::core::{IUnknown, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    };
+    const CANCELLED: u32 = 0x800704C7;
+
+    let is_save = matches!(mode, CookieDialogMode::Save(_));
+    let default_name = match mode {
+        CookieDialogMode::Open => String::new(),
+        CookieDialogMode::Save(name) => name,
+    };
+    run_sta_dialog(move || {
+        let owner = owner_raw.map(|v| HWND(v as *mut core::ffi::c_void));
+        let filter_name = wide_null("MusicHub Cookie 组 (*.json)");
+        let filter_spec = wide_null("*.json");
+        let all_name = wide_null("所有文件 (*.*)");
+        let all_spec = wide_null("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(filter_name.as_ptr()), pszSpec: PCWSTR(filter_spec.as_ptr()) },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all_name.as_ptr()), pszSpec: PCWSTR(all_spec.as_ptr()) },
+        ];
+        let title = wide_null(if is_save { "导出 Cookie 组" } else { "导入 Cookie 组" });
+        let ok_label = wide_null(if is_save { "保存" } else { "打开" });
+        let file_label = wide_null("文件名");
+        let default_ext = wide_null("json");
+        let default_file = wide_null(if is_save { default_name.as_str() } else { "" });
+
+        unsafe {
+            if is_save {
+                let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("无法打开保存窗口: {e}"))?;
+                let opts = dialog.GetOptions().unwrap_or_default();
+                dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                    .map_err(|e| format!("无法初始化保存窗口: {e}"))?;
+                dialog.SetFileTypes(&filters).map_err(|e| format!("无法设置文件类型: {e}"))?;
+                let _ = dialog.SetFileTypeIndex(1);
+                let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+                let _ = dialog.SetOkButtonLabel(PCWSTR(ok_label.as_ptr()));
+                let _ = dialog.SetFileNameLabel(PCWSTR(file_label.as_ptr()));
+                let _ = dialog.SetDefaultExtension(PCWSTR(default_ext.as_ptr()));
+                if !default_name.is_empty() {
+                    let _ = dialog.SetFileName(PCWSTR(default_file.as_ptr()));
+                }
+                match dialog.Show(owner) {
+                    Ok(()) => {}
+                    Err(e) if e.code().0 as u32 == CANCELLED => return Ok(None),
+                    Err(e) => return Err(format!("保存窗口打开失败: {e}")),
+                }
+                let item: IShellItem = dialog.GetResult().map_err(|e| format!("无法获取保存位置: {e}"))?;
+                let display = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| format!("无法读取保存路径: {e}"))?;
+                let path = display.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(display.0 as *const core::ffi::c_void));
+                if path.trim().is_empty() { return Err("保存路径为空".into()); }
+                Ok(Some(path))
+            } else {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("无法打开文件选择窗口: {e}"))?;
+                let opts = dialog.GetOptions().unwrap_or_default();
+                dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                    .map_err(|e| format!("无法初始化文件选择窗口: {e}"))?;
+                dialog.SetFileTypes(&filters).map_err(|e| format!("无法设置文件类型: {e}"))?;
+                let _ = dialog.SetFileTypeIndex(1);
+                let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+                let _ = dialog.SetOkButtonLabel(PCWSTR(ok_label.as_ptr()));
+                let _ = dialog.SetFileNameLabel(PCWSTR(file_label.as_ptr()));
+                match dialog.Show(owner) {
+                    Ok(()) => {}
+                    Err(e) if e.code().0 as u32 == CANCELLED => return Ok(None),
+                    Err(e) => return Err(format!("文件选择窗口打开失败: {e}")),
+                }
+                let item: IShellItem = dialog.GetResult().map_err(|e| format!("无法获取所选文件: {e}"))?;
+                let display = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| format!("无法读取所选文件路径: {e}"))?;
+                let path = display.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(display.0 as *const core::ffi::c_void));
+                if path.trim().is_empty() { return Err("所选文件路径为空".into()); }
+                Ok(Some(path))
+            }
+        }
+    })
+}
+
+#[tauri::command]
+async fn export_cookie_bundle(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let (netease_cookie, qq_raw) = {
+        let cookie = state.cookie.lock().unwrap().clone().unwrap_or_default();
+        let qq = state.qq.lock().unwrap().clone().map(|c| c.raw_json);
+        (cookie, qq)
+    };
+    let netease = if netease_cookie.trim().is_empty() {
+        None
+    } else {
+        Some(CookieBundleNetease { cookie: netease_cookie })
+    };
+    let qq = qq_raw
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|credential| CookieBundleQq { credential });
+    let mut platforms: Vec<&'static str> = Vec::new();
+    if netease.is_some() { platforms.push("netease"); }
+    if qq.is_some() { platforms.push("qq"); }
+    if platforms.is_empty() {
+        return Err("尚未登录任何账号，无法导出 Cookie 组".into());
+    }
+    let bundle = CookieBundle {
+        format: COOKIE_BUNDLE_FORMAT.to_string(),
+        version: COOKIE_BUNDLE_VERSION,
+        exported_at: chrono::Local::now().to_rfc3339(),
+        netease,
+        qq,
+    };
+    let content = serde_json::to_string_pretty(&bundle).map_err(|e| format!("生成 Cookie 组失败: {e}"))?;
+    let owner_raw = main_window_owner_raw(&app);
+    let default_name = format!("MusicHub-Cookies-{}.json", chrono::Local::now().format("%Y%m%d-%H%M"));
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        show_cookie_file_dialog(owner_raw, CookieDialogMode::Save(default_name))
+    })
+    .await
+    .map_err(|e| format!("导出 Cookie 组失败: {e}"))??;
+    let Some(path) = chosen else {
+        return Ok(json!({"saved": false, "cancelled": true, "platforms": platforms}));
+    };
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入 Cookie 组文件失败: {e}"))?;
+    Ok(json!({"saved": true, "path": path, "platforms": platforms}))
+}
+
+#[tauri::command]
+async fn import_cookie_bundle(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let owner_raw = main_window_owner_raw(&app);
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        show_cookie_file_dialog(owner_raw, CookieDialogMode::Open)
+    })
+    .await
+    .map_err(|e| format!("打开 Cookie 组失败: {e}"))??;
+    let Some(path) = chosen else {
+        return Ok(json!({"imported": false, "cancelled": true, "platforms": [], "failed": []}));
+    };
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取 Cookie 组文件: {e}"))?;
+    if meta.len() > COOKIE_BUNDLE_MAX_BYTES {
+        return Err("Cookie 组文件过大".into());
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("无法读取 Cookie 组文件: {e}"))?;
+    let bundle: CookieBundle = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|_| "不是有效的 MusicHub Cookie 组文件".to_string())?;
+    if bundle.format != COOKIE_BUNDLE_FORMAT {
+        return Err("不是有效的 MusicHub Cookie 组文件".into());
+    }
+    if bundle.version != COOKIE_BUNDLE_VERSION {
+        return Err("不支持的 Cookie 组文件版本".into());
+    }
+    if bundle.netease.is_none() && bundle.qq.is_none() {
+        return Err("Cookie 组中没有可导入的登录凭证".into());
+    }
+
+    let mut imported: Vec<&'static str> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+
+    if let Some(part) = bundle.netease {
+        let cookie = part.cookie.trim().to_string();
+        if cookie.is_empty() {
+            failed.push(json!({"platform": "netease", "error": "Cookie 为空"}));
+        } else {
+            match netease::account(&state.client, &cookie).await {
+                Ok(mut acc) if acc["logged_in"].as_bool() == Some(true) => {
+                    match set_session(&state, cookie) {
+                        Ok(()) => {
+                            if let Some(uid) = acc["uid"].as_i64().filter(|u| *u > 0) {
+                                *state.uid.lock().unwrap() = Some(uid);
+                            }
+                            acc["cookie_protected"] = json!(true);
+                            *state.account_cache.lock().unwrap() = Some(acc);
+                            imported.push("netease");
+                        }
+                        Err(e) => failed.push(json!({"platform": "netease", "error": e})),
+                    }
+                }
+                Ok(_) => failed.push(json!({"platform": "netease", "error": "Cookie 已失效，请重新导出"})),
+                Err(e) => failed.push(json!({"platform": "netease", "error": e})),
+            }
+        }
+    }
+    if let Some(part) = bundle.qq {
+        let credential_text = match &part.credential {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        match qqmusic::QqCred::from_json(&credential_text) {
+            Ok(cred) => match qqmusic::vip(&state.client, &cred).await {
+                Ok(_) => match store::save_qq_session(&cred.raw_json) {
+                    Ok(()) => {
+                        *state.qq.lock().unwrap() = Some(cred);
+                        imported.push("qq");
+                    }
+                    Err(e) => failed.push(json!({"platform": "qq", "error": e})),
+                },
+                Err(e) => failed.push(json!({"platform": "qq", "error": e})),
+            },
+            Err(e) => failed.push(json!({"platform": "qq", "error": e})),
+        }
+    }
+
+    if imported.is_empty() {
+        let detail = failed.iter().filter_map(|f| {
+            let platform = match f["platform"].as_str() {
+                Some("netease") => "网易云音乐",
+                Some("qq") => "QQ 音乐",
+                _ => "账号",
+            };
+            Some(format!("{platform}：{}", f["error"].as_str().unwrap_or("导入失败")))
+        }).collect::<Vec<_>>().join("；");
+        return Err(if detail.is_empty() {
+            "Cookie 组导入失败".to_string()
+        } else {
+            format!("Cookie 组导入失败：{detail}")
+        });
+    }
+    Ok(json!({
+        "imported": true,
+        "platforms": imported,
+        "failed": failed,
+        "path": path,
+    }))
+}
+
 // ==================== Session / login ====================
 
 #[tauri::command]
@@ -2745,7 +3037,7 @@ fn main() {
             download_song, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
             begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
-            qq_login_start, qq_login_poll
+            qq_login_start, qq_login_poll, export_cookie_bundle, import_cookie_bundle
         ])
         .run(tauri::generate_context!())
         .expect("error while running MusicHub");
