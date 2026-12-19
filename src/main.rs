@@ -2935,9 +2935,66 @@ fn configure_webview_gpu() {
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
 }
 
+/// Keep MusicHub single-instance. Two simultaneous processes would each own an
+/// audio player and SMTC registration, causing two songs to play at once and
+/// the taskbar media card to show the other instance's song.
+fn acquire_single_instance() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\MusicHub.SingleInstance.v1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle.is_null() {
+            // If the mutex cannot be created, don't block startup.
+            return true;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            false
+        } else {
+            // Keep the mutex handle open for the process lifetime (no Drop on raw handle).
+            true
+        }
+    }
+}
+
+/// Bring the already running MusicHub window back to the foreground.
+fn focus_existing_instance() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("Tauri Window"), PCWSTR::null()) {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 fn main() {
     if std::env::var("MUSIC_HUB_SELFTEST").ok().as_deref() == Some("1") {
         selftest();
+        return;
+    }
+    if !acquire_single_instance() {
+        focus_existing_instance();
         return;
     }
     configure_webview_gpu();
