@@ -10,7 +10,7 @@ mod tagger;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use futures_util::StreamExt;
@@ -146,6 +146,614 @@ fn ensure_start_menu_shortcut_inner() -> Result<(), String> {
 struct SmtcHandle {
     controls: windows::Media::SystemMediaTransportControls,
     last_meta: String,
+}
+
+// ==================== Global media keys & taskbar thumbnail toolbar ====================
+
+static MEDIA_KEY_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+static TASKBAR_BUTTON_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_TITLE: Mutex<String> = Mutex::new(String::new());
+static TASKBAR_COVER_GEN: AtomicU64 = AtomicU64::new(0);
+static TASKBAR_COVER_REQ: Mutex<String> = Mutex::new(String::new());
+static TASKBAR_COVER: Mutex<Option<image::RgbaImage>> = Mutex::new(None);
+static DEFAULT_COVER_ART: std::sync::OnceLock<image::RgbaImage> = std::sync::OnceLock::new();
+
+fn emit_media_command(action: &str) {
+    if let Some(app) = MEDIA_KEY_APP.get() {
+        let _ = app.emit("media-command", json!({"action": action}));
+    }
+}
+
+/// Registers the four hardware media keys as system-wide hotkeys so HID /
+/// Bluetooth headset / keyboard transport buttons control MusicHub ahead of
+/// other players.  System hotkeys take priority over the media-key messages
+/// that other players (such as QQ Music) listen to.  If a key is temporarily
+/// owned elsewhere, registration is retried until it becomes free.
+fn spawn_media_key_listener(app: AppHandle) {
+    let _ = MEDIA_KEY_APP.set(app);
+    let _ = std::thread::Builder::new()
+        .name("musichub-media-keys".into())
+        .spawn(|| {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                RegisterHotKey, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+                VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG,
+                PM_REMOVE, QS_ALLINPUT, WM_HOTKEY,
+            };
+            const HOTKEYS: [(i32, u16, &str); 4] = [
+                (0x4D01, VK_MEDIA_PLAY_PAUSE, "toggle"),
+                (0x4D02, VK_MEDIA_NEXT_TRACK, "next"),
+                (0x4D03, VK_MEDIA_PREV_TRACK, "previous"),
+                (0x4D04, VK_MEDIA_STOP, "pause"),
+            ];
+            let mut registered = [false; 4];
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                // Ensure this thread owns a message queue before RegisterHotKey.
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0);
+            }
+            loop {
+                for (i, &(id, vk, _)) in HOTKEYS.iter().enumerate() {
+                    if !registered[i] {
+                        let ok = unsafe { RegisterHotKey(std::ptr::null_mut(), id, MOD_NOREPEAT, vk as u32) };
+                        if ok != 0 { registered[i] = true; }
+                    }
+                }
+                let any_missing = registered.iter().any(|r| !*r);
+                let timeout = if any_missing { 2000 } else { u32::MAX };
+                unsafe { let _ = MsgWaitForMultipleObjects(0, std::ptr::null(), 0, timeout, QS_ALLINPUT); }
+                while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if msg.message == WM_HOTKEY {
+                        let id = msg.wParam as i32;
+                        if let Some(&(_, _, action)) = HOTKEYS.iter().find(|(hid, _, _)| *hid == id) {
+                            emit_media_command(action);
+                        }
+                    } else {
+                        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                    }
+                }
+            }
+        });
+}
+
+struct TaskbarThumbs {
+    taskbar: windows::Win32::UI::Shell::ITaskbarList3,
+    hwnd: windows::Win32::Foundation::HWND,
+    icon_prev: windows::Win32::UI::WindowsAndMessaging::HICON,
+    icon_next: windows::Win32::UI::WindowsAndMessaging::HICON,
+    icon_play: windows::Win32::UI::WindowsAndMessaging::HICON,
+    icon_pause: windows::Win32::UI::WindowsAndMessaging::HICON,
+    added: bool,
+    playing: bool,
+    has_media: bool,
+}
+unsafe impl Send for TaskbarThumbs {}
+
+static TASKBAR_THUMBS: Mutex<Option<TaskbarThumbs>> = Mutex::new(None);
+
+fn apps_use_light_theme() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    status.0 == 0 && value != 0
+}
+
+fn point_in_tri(x: f32, y: f32, p: [(f32, f32); 3]) -> bool {
+    let sign = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| (ax - cx) * (by - cy) - (bx - cx) * (ay - cy);
+    let d1 = sign(x, y, p[0].0, p[0].1, p[1].0, p[1].1);
+    let d2 = sign(x, y, p[1].0, p[1].1, p[2].0, p[2].1);
+    let d3 = sign(x, y, p[2].0, p[2].1, p[0].0, p[0].1);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+fn create_glyph_icon(kind: u8, light: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+    const SIZE: i32 = 32;
+    let rgb: [u32; 3] = if light { [32, 32, 36] } else { [248, 248, 250] };
+    let inside = |x: f32, y: f32| -> bool {
+        match kind {
+            0 => {
+                let bar = x >= 3.5 && x <= 6.5 && y >= 6.0 && y <= 26.0;
+                bar || point_in_tri(x, y, [(23.5, 5.0), (23.5, 27.0), (7.5, 16.0)])
+            }
+            1 => {
+                let tri = point_in_tri(x, y, [(8.5, 5.0), (8.5, 27.0), (24.5, 16.0)]);
+                let bar = x >= 25.5 && x <= 28.5 && y >= 6.0 && y <= 26.0;
+                tri || bar
+            }
+            2 => point_in_tri(x, y, [(10.0, 5.0), (10.0, 27.0), (26.0, 16.0)]),
+            _ => {
+                (x >= 8.5 && x <= 13.0 && y >= 6.0 && y <= 26.0)
+                    || (x >= 19.0 && x <= 23.5 && y >= 6.0 && y <= 26.0)
+            }
+        }
+    };
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let mut cov = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = px as f32 + (sx as f32 + 0.5) / 4.0;
+                    let y = py as f32 + (sy as f32 + 0.5) / 4.0;
+                    if inside(x, y) { cov += 1; }
+                }
+            }
+            if cov > 0 {
+                let a = cov * 255 / 16;
+                let idx = ((py * SIZE + px) * 4) as usize;
+                pixels[idx] = ((rgb[2] * a) / 255) as u8;
+                pixels[idx + 1] = ((rgb[1] * a) / 255) as u8;
+                pixels[idx + 2] = ((rgb[0] * a) / 255) as u8;
+                pixels[idx + 3] = a as u8;
+            }
+        }
+    }
+    unsafe {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+        let zero_mask = [0u8; 256];
+        let mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(zero_mask.as_ptr() as *const core::ffi::c_void));
+        let info = ICONINFO {
+            fIcon: windows::core::BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon: Option<HICON> = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+        icon
+    }
+}
+
+fn make_taskbar_buttons(st: &TaskbarThumbs) -> [windows::Win32::UI::Shell::THUMBBUTTON; 3] {
+    use windows::Win32::UI::Shell::{
+        THUMBBUTTON, THBF_DISABLED, THBF_ENABLED, THB_FLAGS, THB_ICON, THB_TOOLTIP,
+    };
+    let flags = if st.has_media { THBF_ENABLED } else { THBF_DISABLED };
+    let mask = THB_ICON | THB_FLAGS | THB_TOOLTIP;
+    let mid_icon = if st.playing { st.icon_pause } else { st.icon_play };
+    let mid_tip = if st.playing { "暂停" } else { "播放" };
+    let items = [
+        (1u32, st.icon_prev, "上一首"),
+        (2u32, mid_icon, mid_tip),
+        (3u32, st.icon_next, "下一首"),
+    ];
+    let mut buttons = [THUMBBUTTON::default(), THUMBBUTTON::default(), THUMBBUTTON::default()];
+    for (i, (id, icon, tip)) in items.iter().enumerate() {
+        buttons[i].dwMask = mask;
+        buttons[i].iId = *id;
+        buttons[i].iBitmap = 0;
+        buttons[i].hIcon = *icon;
+        buttons[i].dwFlags = flags;
+        let mut buf = [0u16; 260];
+        for (j, ch) in tip.encode_utf16().take(259).enumerate() { buf[j] = ch; }
+        buttons[i].szTip = buf;
+    }
+    buttons
+}
+
+fn taskbar_update_buttons() {
+    let mut guard = match TASKBAR_THUMBS.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+    let Some(st) = guard.as_mut() else { return; };
+    let buttons = make_taskbar_buttons(st);
+    let mut updated = false;
+    if st.added {
+        if unsafe { st.taskbar.ThumbBarUpdateButtons(st.hwnd, &buttons) }.is_ok() {
+            updated = true;
+        } else {
+            st.added = false;
+        }
+    }
+    if !updated {
+        if let Err(e) = unsafe { st.taskbar.ThumbBarAddButtons(st.hwnd, &buttons) } {
+            eprintln!("MusicHub ThumbBarAddButtons failed: {e}");
+        } else {
+            st.added = true;
+        }
+    }
+}
+
+fn taskbar_set_state(playing: bool, has_media: bool) {
+    let changed = {
+        let mut guard = match TASKBAR_THUMBS.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+        if let Some(st) = guard.as_mut() {
+            let changed = st.playing != playing || st.has_media != has_media;
+            st.playing = playing;
+            st.has_media = has_media;
+            changed
+        } else { false }
+    };
+    if changed { taskbar_update_buttons(); }
+}
+
+unsafe extern "system" fn taskbar_window_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Graphics::Dwm::{DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail};
+    use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, WM_COMMAND, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+        WM_DWMSENDICONICTHUMBNAIL, WNDPROC,
+    };
+    const THBN_CLICKED: u32 = 0x1800;
+    if msg == WM_COMMAND {
+        let raw = wparam.0;
+        let id = (raw & 0xFFFF) as u32;
+        let code = ((raw >> 16) & 0xFFFF) as u32;
+        if code == THBN_CLICKED {
+            match id {
+                1 => { emit_media_command("previous"); return windows::Win32::Foundation::LRESULT(0); }
+                2 => { emit_media_command("toggle"); return windows::Win32::Foundation::LRESULT(0); }
+                3 => { emit_media_command("next"); return windows::Win32::Foundation::LRESULT(0); }
+                _ => {}
+            }
+        }
+    }
+    // DWM iconic thumbnails / live preview: show the current album cover
+    // (or MusicHub's own artwork when no song is loaded) in the taskbar
+    // hover preview instead of a live snapshot of the window.
+    if msg == WM_DWMSENDICONICTHUMBNAIL {
+        let lp = lparam.0;
+        let max_w = ((lp >> 16) & 0xFFFF) as i32;
+        let max_h = (lp & 0xFFFF) as i32;
+        if let Some(hbm) = create_taskbar_bitmap(max_w.max(1), max_h.max(1)) {
+            unsafe {
+                let _ = DwmSetIconicThumbnail(hwnd, hbm, 0);
+                let _ = DeleteObject(HGDIOBJ(hbm.0));
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if msg == WM_DWMSENDICONICLIVEPREVIEWBITMAP {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+            ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
+        } else {
+            (512, 512)
+        };
+        let side = cw.min(ch).min(512).max(16);
+        if let Some(hbm) = create_taskbar_bitmap(side, side) {
+            unsafe {
+                let _ = DwmSetIconicLivePreviewBitmap(hwnd, hbm, None, 0);
+                let _ = DeleteObject(HGDIOBJ(hbm.0));
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    let created_msg = TASKBAR_BUTTON_CREATED_MSG.load(Ordering::SeqCst);
+    if created_msg != 0 && msg == created_msg {
+        taskbar_update_buttons();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    let old = TASKBAR_OLD_WNDPROC.load(Ordering::SeqCst);
+    if old != 0 {
+        let proc: WNDPROC = std::mem::transmute(old);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn setup_taskbar_thumbnail(app: &AppHandle) {
+    use windows::core::{w, IUnknown, GUID};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::ITaskbarList3;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SetWindowLongPtrW, GWLP_WNDPROC};
+    let Some(window) = app.get_webview_window("main") else { return; };
+    let Ok(raw) = window.hwnd() else { return; };
+    let hwnd = HWND(raw.0);
+    TASKBAR_MAIN_HWND.store(raw.0 as usize, Ordering::SeqCst);
+    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+    let clsid = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+    let taskbar: ITaskbarList3 = match unsafe { CoCreateInstance(&clsid, None::<&IUnknown>, CLSCTX_INPROC_SERVER) } {
+        Ok(t) => t,
+        Err(e) => { eprintln!("MusicHub taskbar init failed: {e}"); return; }
+    };
+    if let Err(e) = unsafe { taskbar.HrInit() } {
+        eprintln!("MusicHub taskbar HrInit failed: {e}");
+        return;
+    }
+    let light = apps_use_light_theme();
+    let (Some(icon_prev), Some(icon_next), Some(icon_play), Some(icon_pause)) = (
+        create_glyph_icon(0, light), create_glyph_icon(1, light),
+        create_glyph_icon(2, light), create_glyph_icon(3, light),
+    ) else {
+        eprintln!("MusicHub taskbar icon creation failed");
+        return;
+    };
+    {
+        let mut guard = match TASKBAR_THUMBS.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+        *guard = Some(TaskbarThumbs {
+            taskbar, hwnd, icon_prev, icon_next, icon_play, icon_pause,
+            added: false, playing: false, has_media: false,
+        });
+    }
+    let created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+    TASKBAR_BUTTON_CREATED_MSG.store(created_msg, Ordering::SeqCst);
+    let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, taskbar_window_proc as usize as isize) };
+    if old != 0 {
+        TASKBAR_OLD_WNDPROC.store(old, Ordering::SeqCst);
+    }
+    enable_iconic_taskbar_preview(hwnd);
+    taskbar_update_buttons();
+}
+
+fn enable_iconic_taskbar_preview(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
+    };
+    let on: i32 = 1;
+    let ptr = &on as *const i32 as *const core::ffi::c_void;
+    unsafe {
+        if let Err(e) = DwmSetWindowAttribute(hwnd, DWMWA_HAS_ICONIC_BITMAP, ptr, 4) {
+            eprintln!("MusicHub DWMWA_HAS_ICONIC_BITMAP failed: {e}");
+        }
+        if let Err(e) = DwmSetWindowAttribute(hwnd, DWMWA_FORCE_ICONIC_REPRESENTATION, ptr, 4) {
+            eprintln!("MusicHub DWMWA_FORCE_ICONIC_REPRESENTATION failed: {e}");
+        }
+    }
+}
+
+fn invalidate_taskbar_iconic() {
+    let raw = TASKBAR_MAIN_HWND.load(Ordering::SeqCst);
+    if raw == 0 { return; }
+    use windows::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps;
+    let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+    unsafe { let _ = DwmInvalidateIconicBitmaps(hwnd); }
+}
+
+fn paint_rounded_rect(img: &mut image::RgbaImage, cx: f32, cy: f32, half_w: f32, half_h: f32, radius: f32, color: [u8; 3], alpha: f32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let x0 = ((cx - half_w - 2.0).floor() as i32).max(0);
+    let x1 = ((cx + half_w + 2.0).ceil() as i32).min(w - 1);
+    let y0 = ((cy - half_h - 2.0).floor() as i32).max(0);
+    let y1 = ((cy + half_h + 2.0).ceil() as i32).min(h - 1);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let qx = (px - cx).abs() - (half_w - radius);
+            let qy = (py - cy).abs() - (half_h - radius);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius;
+            let cov = (0.5 - dist).clamp(0.0, 1.0) * alpha;
+            if cov <= 0.0 { continue; }
+            let p = img.get_pixel_mut(x as u32, y as u32);
+            for c in 0..3 {
+                let dst = p[c] as f32;
+                p[c] = (dst + (color[c] as f32 - dst) * cov).round().clamp(0.0, 255.0) as u8;
+            }
+            p[3] = 255;
+        }
+    }
+}
+
+/// Branded fallback shown in the taskbar preview when no song cover is loaded.
+fn make_default_cover_art() -> image::RgbaImage {
+    const S: u32 = 512;
+    let mut img = image::RgbaImage::new(S, S);
+    for y in 0..S {
+        for x in 0..S {
+            let fx = x as f32 / S as f32;
+            let fy = y as f32 / S as f32;
+            let t = (fx * 0.42 + fy * 0.58).clamp(0.0, 1.0);
+            let dx = fx - 0.5;
+            let dy = fy - 0.4;
+            let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 2.0).clamp(0.0, 1.0);
+            let r = 22.0 + 18.0 * (1.0 - t) + 18.0 * glow;
+            let g = 28.0 + 28.0 * (1.0 - t) + 26.0 * glow;
+            let b = 44.0 + 44.0 * (1.0 - t) + 40.0 * glow;
+            img.put_pixel(x, y, image::Rgba([r as u8, g as u8, b as u8, 255]));
+        }
+    }
+    let heights = [0.22f32, 0.44, 0.70, 0.40, 0.20];
+    let bar_w = 48.0f32;
+    let gap = 22.0f32;
+    let total = 5.0 * bar_w + 4.0 * gap;
+    let start = (S as f32 - total) / 2.0;
+    for (i, hf) in heights.iter().enumerate() {
+        let cx = start + bar_w / 2.0 + i as f32 * (bar_w + gap);
+        let half_h = (S as f32 * hf) / 2.0;
+        paint_rounded_rect(&mut img, cx, S as f32 / 2.0, bar_w / 2.0, half_h, bar_w / 2.0, [244, 246, 252], 0.96);
+    }
+    img
+}
+
+fn taskbar_source_image() -> image::RgbaImage {
+    if let Ok(guard) = TASKBAR_COVER.lock() {
+        if let Some(img) = guard.as_ref() { return img.clone(); }
+    }
+    DEFAULT_COVER_ART.get_or_init(make_default_cover_art).clone()
+}
+
+fn rgba_to_hbitmap(img: &image::RgbaImage) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 { return None; }
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    for (src, dst) in img.as_raw().chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    unsafe {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+        Some(color)
+    }
+}
+
+fn create_taskbar_bitmap(max_w: i32, max_h: i32) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    let src = taskbar_source_image();
+    let limit = max_w.min(max_h).clamp(16, 512) as u32;
+    let resized = if src.width() == limit && src.height() == limit {
+        src
+    } else {
+        image::imageops::resize(&src, limit, limit, image::imageops::FilterType::CatmullRom)
+    };
+    rgba_to_hbitmap(&resized)
+}
+
+fn hires_cover_url(url: &str) -> String {
+    let raw = url.trim();
+    if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("blob:") {
+        return raw.to_string();
+    }
+    static QQ_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = QQ_RE.get_or_init(|| {
+        Regex::new(r"(?i)(/T\d{3})(?:R\d+x\d+)?(M000[^/?#]+\.(?:jpe?g|png|webp))").unwrap()
+    });
+    if let Some(caps) = re.captures(raw) {
+        let full = caps.get(0).unwrap();
+        let replacement = format!("{}R800x800{}", &caps[1], &caps[2]);
+        let mut out = String::with_capacity(raw.len() + 16);
+        out.push_str(&raw[..full.start()]);
+        out.push_str(&replacement);
+        out.push_str(&raw[full.end()..]);
+        return out;
+    }
+    if raw.contains("music.126.net") {
+        if let Ok(mut u) = url::Url::parse(raw) {
+            let pairs: Vec<(String, String)> = u
+                .query_pairs()
+                .filter(|(k, _)| k != "param")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            u.query_pairs_mut().clear();
+            for (k, v) in pairs { u.query_pairs_mut().append_pair(&k, &v); }
+            u.query_pairs_mut().append_pair("param", "800y800");
+            return u.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn cover_to_square(src: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    let (w, h) = (src.width(), src.height());
+    let side = w.min(h).max(1);
+    let cropped = if w == h {
+        src.clone()
+    } else {
+        image::imageops::crop_imm(src, (w - side) / 2, (h - side) / 2, side, side).to_image()
+    };
+    if side == size {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, size, size, image::imageops::FilterType::Lanczos3)
+    }
+}
+
+async fn fetch_taskbar_cover(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let url = url.trim();
+    if url.is_empty() { return None; }
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64) = rest.split_once(',')?;
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok();
+    }
+    let builder = client
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0")
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+    let resp = netease::send_retry(builder, "获取封面失败").await.ok()?;
+    if !resp.status().is_success() { return None; }
+    if resp.content_length().unwrap_or(0) > 10 * 1024 * 1024 { return None; }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 { return None; }
+    Some(bytes.to_vec())
+}
+
+async fn load_taskbar_cover(app: AppHandle, client: reqwest::Client, hi_url: String, fallback_url: String, gen: u64) {
+    let mut bytes = fetch_taskbar_cover(&client, &hi_url).await;
+    if bytes.is_none() && !fallback_url.is_empty() && fallback_url != hi_url {
+        bytes = fetch_taskbar_cover(&client, &fallback_url).await;
+    }
+    if TASKBAR_COVER_GEN.load(Ordering::SeqCst) != gen { return; }
+    let decoded = bytes.and_then(|b| image::load_from_memory(&b).ok());
+    let updated = match decoded {
+        Some(img) => {
+            let rgba = img.to_rgba8();
+            let square = cover_to_square(&rgba, 512);
+            *TASKBAR_COVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(square);
+            true
+        }
+        None => {
+            *TASKBAR_COVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            false
+        }
+    };
+    if !updated {
+        eprintln!("MusicHub taskbar cover unavailable; using default artwork");
+    }
+    let _ = app.run_on_main_thread(move || {
+        if TASKBAR_COVER_GEN.load(Ordering::SeqCst) == gen {
+            invalidate_taskbar_iconic();
+        }
+    });
 }
 
 fn init_smtc(
@@ -311,8 +919,53 @@ fn smtc_update(
     duration: f64,
     has_media: bool,
 ) -> Result<(), String> {
+    let base_cover = cover.trim().to_string();
+    let desired_cover = if base_cover.is_empty() { String::new() } else { hires_cover_url(&base_cover) };
+    let cover_changed = {
+        let mut last = TASKBAR_COVER_REQ.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != desired_cover {
+            *last = desired_cover.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if cover_changed {
+        let gen = TASKBAR_COVER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        if desired_cover.is_empty() {
+            *TASKBAR_COVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = app.run_on_main_thread(move || {
+                if TASKBAR_COVER_GEN.load(Ordering::SeqCst) == gen {
+                    invalidate_taskbar_iconic();
+                }
+            });
+        } else {
+            let client = state.client.clone();
+            let cover_app = app.clone();
+            tauri::async_runtime::spawn(load_taskbar_cover(cover_app, client, desired_cover, base_cover, gen));
+        }
+    }
     let smtc = state.smtc.clone();
+    let title_app = app.clone();
+    // The taskbar hover preview header shows the native window title: use the
+    // current song name while a track is loaded (Windows truncates long titles
+    // with an ellipsis) and restore the app name when nothing is loaded.
+    let native_title = if has_media && !title.is_empty() {
+        title.clone()
+    } else {
+        "MusicHub".to_string()
+    };
     let _ = app.run_on_main_thread(move || {
+        {
+            let mut cur = WINDOW_TITLE.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur != native_title {
+                *cur = native_title.clone();
+                if let Some(win) = title_app.get_webview_window("main") {
+                    let _ = win.set_title(&native_title);
+                }
+            }
+        }
+        taskbar_set_state(playing, has_media);
         if let Ok(mut guard) = smtc.lock() {
             if let Some(handle) = guard.as_mut() {
                 if let Err(e) = apply_smtc_update(
@@ -337,38 +990,82 @@ fn set_session(state: &AppState, cookie: String) -> Result<(), String> {
     Ok(())
 }
 
-fn default_netease_dir() -> String {
+fn user_music_fallback_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("Music").join("Music_Hub").join("Netease_Download")
-        .to_string_lossy().to_string()
+        .join("Music")
+}
+
+/// The user's real Windows "Music" known folder (which may be redirected to
+/// another drive, e.g. D:\Users\<name>\Music), falling back to %USERPROFILE%\Music.
+fn known_music_dir() -> PathBuf {
+    use windows::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_MYMUSIC};
+    let mut buf = [0u16; 260];
+    let ok = unsafe { SHGetFolderPathW(None, CSIDL_MYMUSIC as i32, None, 0, &mut buf) }.is_ok();
+    if ok {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            let s = String::from_utf16_lossy(&buf[..len]);
+            if !s.trim().is_empty() { return PathBuf::from(s); }
+        }
+    }
+    user_music_fallback_dir()
+}
+
+fn default_netease_dir() -> String {
+    known_music_dir().join("Music_Hub").join("Netease_Download").to_string_lossy().to_string()
 }
 
 fn default_qq_dir() -> String {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Music").join("Music_Hub").join("QQ_Music_Download")
-        .to_string_lossy().to_string()
+    known_music_dir().join("Music_Hub").join("QQ_Music_Download").to_string_lossy().to_string()
 }
 
 /// Previous default folders. Kept only to migrate existing settings that still
 /// point at the old defaults; user-customized paths are never touched.
 fn legacy_netease_dir() -> String {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Music").join("网易云音乐")
-        .to_string_lossy().to_string()
+    user_music_fallback_dir().join("网易云音乐").to_string_lossy().to_string()
 }
 
 fn legacy_qq_dir() -> String {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Music").join("QQ音乐")
-        .to_string_lossy().to_string()
+    user_music_fallback_dir().join("QQ音乐").to_string_lossy().to_string()
+}
+
+/// Default folders used by earlier versions that hard-coded %USERPROFILE%\Music
+/// instead of the real (possibly redirected) Windows Music known folder.
+fn previous_default_netease_dir() -> String {
+    user_music_fallback_dir().join("Music_Hub").join("Netease_Download").to_string_lossy().to_string()
+}
+
+fn previous_default_qq_dir() -> String {
+    user_music_fallback_dir().join("Music_Hub").join("QQ_Music_Download").to_string_lossy().to_string()
+}
+
+fn migrate_dir_files(old: &str, new: &str) {
+    let oldp = PathBuf::from(old);
+    let newp = PathBuf::from(new);
+    if same_dir(old, new) || !oldp.is_dir() { return; }
+    if std::fs::create_dir_all(&newp).is_err() { return; }
+    let Ok(rd) = std::fs::read_dir(&oldp) else { return; };
+    for entry in rd.flatten() {
+        let src = entry.path();
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !is_file { continue; }
+        let dest = newp.join(entry.file_name());
+        if dest.exists() { continue; }
+        if std::fs::rename(&src, &dest).is_err() && std::fs::copy(&src, &dest).is_ok() {
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    let _ = std::fs::remove_dir(&oldp);
+    if let Some(parent) = oldp.parent() { let _ = std::fs::remove_dir(parent); }
+}
+
+/// Move files downloaded into the old hard-coded default folders to the real
+/// system Music folder defaults (best effort, runs in a background thread).
+fn migrate_previous_default_downloads() {
+    migrate_dir_files(&previous_default_netease_dir(), &default_netease_dir());
+    migrate_dir_files(&previous_default_qq_dir(), &default_qq_dir());
 }
 
 fn same_dir(a: &str, b: &str) -> bool {
@@ -634,15 +1331,26 @@ fn load_settings() -> Settings {
     let mut s: Settings = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .unwrap_or_default();
-    // Migrate old default folders to the new Music_Hub defaults. Custom paths
-    // chosen by the user are preserved.
-    let (old_ne, new_ne) = (legacy_netease_dir(), default_netease_dir());
-    let (old_qq, new_qq) = (legacy_qq_dir(), default_qq_dir());
+    // Migrate old default folders to the new Music_Hub defaults under the
+    // real Windows Music known folder. Custom paths chosen by the user are
+    // preserved.
+    let new_ne = default_netease_dir();
+    let new_qq = default_qq_dir();
+    let old_ne_dirs = [legacy_netease_dir(), previous_default_netease_dir()];
+    let old_qq_dirs = [legacy_qq_dir(), previous_default_qq_dir()];
     let mut changed = false;
-    if same_dir(&s.netease_dir, &old_ne) { s.netease_dir = new_ne.clone(); changed = true; }
-    if same_dir(&s.qq_dir, &old_qq) { s.qq_dir = new_qq.clone(); changed = true; }
-    if same_dir(&s.netease_last_valid_dir, &old_ne) { s.netease_last_valid_dir = new_ne; changed = true; }
-    if same_dir(&s.qq_last_valid_dir, &old_qq) { s.qq_last_valid_dir = new_qq; changed = true; }
+    if s.netease_dir.trim().is_empty() || old_ne_dirs.iter().any(|d| same_dir(&s.netease_dir, d)) {
+        s.netease_dir = new_ne.clone(); changed = true;
+    }
+    if s.qq_dir.trim().is_empty() || old_qq_dirs.iter().any(|d| same_dir(&s.qq_dir, d)) {
+        s.qq_dir = new_qq.clone(); changed = true;
+    }
+    if s.netease_last_valid_dir.trim().is_empty() || old_ne_dirs.iter().any(|d| same_dir(&s.netease_last_valid_dir, d)) {
+        if s.netease_last_valid_dir != new_ne { s.netease_last_valid_dir = new_ne; changed = true; }
+    }
+    if s.qq_last_valid_dir.trim().is_empty() || old_qq_dirs.iter().any(|d| same_dir(&s.qq_last_valid_dir, d)) {
+        if s.qq_last_valid_dir != new_qq { s.qq_last_valid_dir = new_qq; changed = true; }
+    }
     if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
     if changed { let _ = persist_settings(&s); }
     s
@@ -666,6 +1374,19 @@ fn get_default_dirs() -> Value {
 }
 
 #[tauri::command]
+fn open_download_folder(path: String) -> Result<(), String> {
+    let raw = path.trim();
+    if raw.is_empty() { return Err("下载目录为空".into()); }
+    let dir = PathBuf::from(raw);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("无法打开下载目录: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn save_settings(mut settings: Settings) -> Result<Settings, String> {
     let existing = load_settings();
     if settings.netease_dir.trim().is_empty() { settings.netease_dir = default_netease_dir(); }
@@ -678,6 +1399,8 @@ fn save_settings(mut settings: Settings) -> Result<Settings, String> {
     if settings.netease_last_valid_dir.trim().is_empty() { settings.netease_last_valid_dir = existing.netease_last_valid_dir; }
     if settings.qq_last_valid_dir.trim().is_empty() { settings.qq_last_valid_dir = existing.qq_last_valid_dir; }
     persist_settings(&settings)?;
+    let _ = std::fs::create_dir_all(settings.netease_dir.trim());
+    let _ = std::fs::create_dir_all(settings.qq_dir.trim());
     Ok(settings)
 }
 
@@ -721,22 +1444,24 @@ fn power_guard_sender() -> &'static std::sync::mpsc::Sender<bool> {
     })
 }
 
-struct DownloadGuard { hwnd: Option<isize> }
+static SHUTDOWN_BLOCK_HWND: AtomicUsize = AtomicUsize::new(0);
+
+struct DownloadGuard;
 
 impl DownloadGuard {
     fn acquire(app: &AppHandle) -> Self {
         if ACTIVE_DOWNLOADS.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = power_guard_sender().send(true);
-            let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+            let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as usize);
             if let Some(h) = hwnd {
+                SHUTDOWN_BLOCK_HWND.store(h, Ordering::SeqCst);
                 let reason: Vec<u16> = "MusicHub 正在下载歌曲，请等待下载完成后再关机\0".encode_utf16().collect();
                 unsafe {
                     windows_sys::Win32::System::Shutdown::ShutdownBlockReasonCreate(h as _, reason.as_ptr());
                 }
             }
-            return Self { hwnd };
         }
-        Self { hwnd: None }
+        Self
     }
 }
 
@@ -744,7 +1469,10 @@ impl Drop for DownloadGuard {
     fn drop(&mut self) {
         if ACTIVE_DOWNLOADS.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _ = power_guard_sender().send(false);
-            if let Some(h) = self.hwnd {
+            // Always destroy against the window handle stored when the block
+            // was created, even if overlapping guards finish out of order.
+            let h = SHUTDOWN_BLOCK_HWND.swap(0, Ordering::SeqCst);
+            if h != 0 {
                 unsafe {
                     windows_sys::Win32::System::Shutdown::ShutdownBlockReasonDestroy(h as _);
                 }
@@ -1209,7 +1937,7 @@ async fn download_song(
     }
 
     let embed_text = if want_embed && !lyric_text.is_empty() { Some(lyric_text.as_str()) } else { None };
-    if write_metadata || embed_text.is_some() {
+    if lofty_supported_ext(ext) {
         let cover: Option<Vec<u8>> = if write_metadata {
             if pic_url.trim().is_empty() {
                 notes.push("缺少封面地址".into());
@@ -1228,7 +1956,7 @@ async fn download_song(
             title: title.to_string(), artist: artist.clone(), album: album.to_string(),
             year, track, disc: None,
         };
-        if let Err(e) = tagger::write_metadata(&path, &meta, cover.as_deref(), embed_text) {
+        if let Err(e) = tagger::write_tags(&path, &meta, cover.as_deref(), embed_text, write_metadata) {
             notes.push(e);
         }
     }
@@ -1613,7 +2341,7 @@ async fn qq_download(
         std::fs::write(&lrc_path, &lyric_text).map_err(|e| e.to_string())?;
     }
     let embed_text = if want_embed && !lyric_text.is_empty() { Some(lyric_text.as_str()) } else { None };
-    if write_metadata || embed_text.is_some() {
+    if lofty_supported_ext(ext) {
         let cover = if write_metadata {
             // Fetch the highest-quality QQ cover available (R1200/R800 fallback
             // to R500), then normalize to exactly 500×500 JPEG before embedding.
@@ -1649,7 +2377,7 @@ async fn qq_download(
         let track = raw["index_album"].as_u64().filter(|v| *v > 0).map(|v| v as u32);
         let disc = raw["index_cd"].as_u64().filter(|v| *v > 0).map(|v| v as u32);
         let meta = tagger::SongMeta { title: title.into(), artist: artist.clone(), album: album.into(), year, track, disc };
-        if let Err(e) = tagger::write_metadata(&path, &meta, cover.as_deref(), embed_text) {
+        if let Err(e) = tagger::write_tags(&path, &meta, cover.as_deref(), embed_text, write_metadata) {
             notes.push(e);
         }
     }
@@ -1696,6 +2424,10 @@ fn selftest() {
         match netease::search(&client, "晴天 周杰伦", 3, &cookie).await {
             Ok(v) => {
                 println!("search: {} -> {:?}", v.len(), v.first().map(|x| (&x["name"], &x["artist"])));
+                #[cfg(debug_assertions)]
+                for s in v.iter().take(3) {
+                    println!("  NE_DEBUG {:?} vip={} fee={:?} priv={:?}", s["name"], s["vip"], s["_fee"], s["_privilege"]);
+                }
                 for s in v.iter().take(3) {
                     if let Some(id) = s["id"].as_i64() {
                         match netease::song_url_with_fallback(&client, id, "jymaster", &cookie).await {
@@ -1785,12 +2517,31 @@ fn selftest() {
                     Err(e) => println!("qq_user: ERR {e}"),
                 }
                 match qqmusic::search(&client, &cred, "晴天 周杰伦", 3).await {
-                    Ok(v) => println!("qq_search: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["mid"]))),
+                    Ok(v) => {
+                        println!("qq_search: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["mid"])));
+                        #[cfg(debug_assertions)]
+                        for s in v.iter().take(3) {
+                            println!("  QQ_DEBUG {:?} vip={} pay={:?} price={:?} fee={:?} action={:?}", s["name"], s["vip"], s["_pay"], s["_price"], s["_fee"], s["_action"]);
+                        }
+                    }
                     Err(e) => println!("qq_search: ERR {e}"),
+                }
+                #[cfg(debug_assertions)]
+                match qqmusic::search(&client, &cred, "Re：End of a Dream", 2).await {
+                    Ok(v) => {
+                        for s in v.iter().take(2) {
+                            println!("  QQ_DEBUG2 {:?} vip={} pay={:?} price={:?} fee={:?} action={:?}", s["name"], s["vip"], s["_pay"], s["_price"], s["_fee"], s["_action"]);
+                        }
+                    }
+                    Err(e) => println!("qq_search2: ERR {e}"),
                 }
                 match qqmusic::liked(&client, &cred).await {
                     Ok(v) => {
                         println!("qq_liked: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["mid"])));
+                        #[cfg(debug_assertions)]
+                        for s in v.iter().take(5) {
+                            println!("  QQ_LIKED_DEBUG {:?} vip={} pay={:?} price={:?} action={:?}", s["name"], s["vip"], s["_pay"], s["_price"], s["_action"]);
+                        }
                         for s in v.iter().take(3) {
                             if let Some(mid) = s["mid"].as_str() {
                                 let mm = s["media_mid"].as_str().unwrap_or(mid);
@@ -1939,6 +2690,19 @@ fn main() {
             client: netease::http_client(),
         })
         .setup(move |app| {
+            // Ensure the default download folders exist as soon as the app
+            // starts (the installer also creates them for installed builds) and
+            // move files left in the old hard-coded default folders.
+            let _ = std::fs::create_dir_all(default_netease_dir());
+            let _ = std::fs::create_dir_all(default_qq_dir());
+            let startup_settings = load_settings();
+            let ne_dir = startup_settings.netease_dir.trim().to_string();
+            let qq_dir = startup_settings.qq_dir.trim().to_string();
+            if !ne_dir.is_empty() { let _ = std::fs::create_dir_all(ne_dir); }
+            if !qq_dir.is_empty() { let _ = std::fs::create_dir_all(qq_dir); }
+            let _ = std::thread::Builder::new()
+                .name("musichub-migrate-downloads".into())
+                .spawn(migrate_previous_default_downloads);
             // Fit the initial window to the current monitor in logical pixels so
             // high-DPI scaling and small/portrait screens never push it off-screen.
             if let Some(window) = app.get_webview_window("main") {
@@ -1962,6 +2726,8 @@ fn main() {
                     }
                 }
             }
+            spawn_media_key_listener(app.handle().clone());
+            setup_taskbar_thumbnail(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1976,7 +2742,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             session_status, start_login, poll_login, logout,
             get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song,
-            download_song, get_settings, get_default_dirs, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
+            download_song, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
             begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
             qq_login_start, qq_login_poll

@@ -35,7 +35,7 @@
         <div class="mini-name" id="sidebarName">未登录</div>
         <button class="btn btn-primary btn-sm" id="sidebarLoginBtn">扫码登录</button>
       </div>
-      <div class="version" id="appVersion">v1.0.23 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.31 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -192,6 +192,7 @@
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
                 <input class="input" id="setNeDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="openDownloadDir('ne')" data-i18n="打开">打开</button>
                 <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('ne')" data-i18n="默认">默认</button>
               </div>
             </label>
@@ -234,6 +235,7 @@
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
                 <input class="input" id="setQqDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="openDownloadDir('qq')" data-i18n="打开">打开</button>
                 <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('qq')" data-i18n="默认">默认</button>
               </div>
             </label>
@@ -258,7 +260,7 @@
       <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
       <div class="login-status" id="settingsStatus"></div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.23</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.31</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -340,7 +342,7 @@
     <morph-icon class="player-cover-fallback" data-icon="audio-lines" data-size="20" data-stroke="1.8"></morph-icon>
   </div>
   <div class="player-info clickable" onclick="openPlayerView()">
-    <div id="playerTitle" class="player-title">未在播放</div>
+    <div class="player-title-row"><span id="playerTitle" class="player-title">未在播放</span><span class="vip-badge hidden" id="playerVipBadge">VIP</span></div>
     <div class="player-meta-line"><span id="playerSource" class="source-badge hidden"></span><span id="playerArtist" class="player-artist">点击任意歌曲开始播放</span></div>
   </div>
   <div class="player-controls">
@@ -363,6 +365,7 @@
 
 <!-- FULL PLAYER VIEW -->
 <div class="play-view hidden" id="playView">
+  <div class="play-bg" aria-hidden="true"><div class="play-bg-art" id="playBgArt"></div></div>
   <div class="play-top">
     <button class="play-icon-btn" onclick="closePlayerView()" title="返回" data-i18n-title="返回"><morph-icon data-icon="chevron-left" data-size="22" data-stroke="2"></morph-icon></button>
     <div class="play-top-title" data-i18n="正在播放">正在播放</div>
@@ -386,7 +389,7 @@
     <section class="play-side">
       <div class="play-meta">
         <div class="play-source" id="playSource" data-platform="">MusicHub</div>
-        <h2 class="play-song-title" id="playTitle">未在播放</h2>
+        <div class="play-title-row"><h2 class="play-song-title" id="playTitle">未在播放</h2><span class="vip-badge hidden" id="playVipBadge">VIP</span></div>
         <div class="play-song-artist" id="playArtist">点击任意歌曲开始播放</div>
         <div class="play-song-album" id="playAlbum"></div>
         <div class="play-actual-quality" id="playActualQuality">音质 —</div>

@@ -34,6 +34,7 @@ const state = {
     lyricLines: [], wordTimed: false, activeLyric: -1, actualQuality: '',
     lyricReqId: 0, coverReqId: 0, playReqId: 0, queueOpen: false,
     lyricEls: [], lyricWordEls: [], lyricZoom: 1,
+    resumeTime: 0, resumeKey: '', resumeDuration: 0, loadedKey: '',
   },
   coverFlow: { open: false, index: 0, queue: [], size: 0, lyricVisible: false, lyricLine: -2, lyricLinesRef: null, lyricWords: [], lyricFitWidth: 0 },
   coverDataCache: new Map(),
@@ -45,8 +46,9 @@ const state = {
 const spectrumState = {
   ctx: null, sourceNode: null, splitter: null, silentGain: null,
   analyserL: null, analyserR: null, freqL: null, freqR: null,
-  bands: 48, curL: null, curR: null, targetL: null, targetR: null,
+  bands: 48, curL: null, curR: null, curB: null, targetL: null, targetR: null,
   canvas: null, ctx2d: null, w: 0, h: 0,
+  decayRaf: 0, decayActive: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -154,7 +156,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.23');
+  const display = formatAppVersion(v || '1.0.31');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -163,7 +165,7 @@ async function loadAppVersion() {
 }
 
 // ==================== Language / localization ====================
-const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统 Music 文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」；如需保存到同一目录，把两处下载目录改成相同路径即可。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>。';
+const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建，可点击目录右侧「打开」直接查看；如需保存到同一目录，把两处下载目录改成相同路径即可。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>。';
 function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
   root.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
@@ -442,6 +444,142 @@ function setMiniCover(pic) {
   applySrc(pic, false);
 }
 
+// ==================== Last played session persistence ====================
+const PLAYBACK_SESSION_KEY = 'musichub.playbackSession.v1';
+let lastPlaybackSessionSave = 0;
+
+function songForSession(s) {
+  if (!s || typeof s !== 'object') return null;
+  const out = {};
+  for (const k of Object.keys(s)) {
+    const v = s[k];
+    if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+  }
+  const ok = out.source === 'qq' ? !!out.mid : out.id != null;
+  return ok ? out : null;
+}
+
+function currentPlaybackTime(a) {
+  const p = state.player, s = p.current;
+  if (!s) return 0;
+  if (a && a.src && p.loadedKey === songPlaybackKey(s)) {
+    const t = Number(a.currentTime);
+    if (isFinite(t) && t > 0) return t;
+  }
+  return p.resumeKey === songPlaybackKey(s) ? (Number(p.resumeTime) || 0) : 0;
+}
+
+function audioLoadedForCurrent() {
+  const a = audioEl();
+  const s = state.player.current;
+  return !!(a && a.src && s && state.player.loadedKey === songPlaybackKey(s));
+}
+
+function playbackClockTime() {
+  const a = audioEl();
+  if (audioLoadedForCurrent()) return Math.max(0, Number(a.currentTime) || 0);
+  const s = state.player.current;
+  if (s && state.player.resumeKey === songPlaybackKey(s)) return Math.max(0, Number(state.player.resumeTime) || 0);
+  return 0;
+}
+
+function savePlaybackSession(force = false) {
+  const now = Date.now();
+  if (!force && now - lastPlaybackSessionSave < 1500) return;
+  lastPlaybackSessionSave = now;
+  try {
+    const p = state.player, s = p.current;
+    if (!s || !Array.isArray(p.queue) || !p.queue.length) return;
+    const a = audioEl();
+    const queue = p.queue.map(songForSession).filter(Boolean);
+    if (!queue.length) return;
+    let idx = Number(p.index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= queue.length) {
+      idx = queue.findIndex(x => songPlaybackKey(x) === songPlaybackKey(s));
+      const curForFallback = songForSession(s);
+      if (idx < 0 && curForFallback) { queue.push(curForFallback); idx = queue.length - 1; }
+    }
+    const cur = queue[idx] || songForSession(s);
+    if (!cur) return;
+    const total = a && isFinite(a.duration) && a.duration > 0
+      ? a.duration
+      : (Number(cur.duration) || Number(p.resumeDuration) || 0);
+    let time = currentPlaybackTime(a);
+    if (total > 0) time = Math.min(time, Math.max(0, total - 0.1));
+    const data = {
+      v: 1, queue, index: idx,
+      time: Number.isFinite(time) ? Number(time.toFixed(2)) : 0,
+      duration: total || 0,
+      history: (p.history || []).filter(i => Number.isInteger(i) && i >= 0 && i < queue.length).slice(-200),
+      mode: p.mode || 'list',
+      savedAt: now,
+    };
+    let json = JSON.stringify(data);
+    if (json.length > 1600000) {
+      // Very large queues: keep the current track so the last played song still restores.
+      data.queue = [cur]; data.index = 0; data.history = [];
+      json = JSON.stringify(data);
+    }
+    localStorage.setItem(PLAYBACK_SESSION_KEY, json);
+  } catch (_) {}
+}
+
+function loadPlaybackSession() {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_SESSION_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.v !== 1 || !Array.isArray(data.queue)) return null;
+    const queue = data.queue.map(songForSession).filter(Boolean);
+    if (!queue.length) return null;
+    let idx = Number(data.index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= queue.length) idx = 0;
+    const time = Math.max(0, Number(data.time) || 0);
+    const duration = Math.max(0, Number(data.duration) || 0);
+    const history = Array.isArray(data.history)
+      ? data.history.filter(i => Number.isInteger(i) && i >= 0 && i < queue.length)
+      : [];
+    return { queue, index: idx, time, duration, history };
+  } catch (_) { return null; }
+}
+
+function restorePlaybackSession() {
+  const data = loadPlaybackSession();
+  if (!data) return false;
+  const s = data.queue[data.index];
+  const p = state.player;
+  p.queue = data.queue;
+  p.index = data.index;
+  p.history = data.history;
+  p.current = s;
+  const total = Number(s.duration) || data.duration || 0;
+  const dur = total > 0 ? total : 0;
+  const time = dur > 0 ? Math.min(data.time, Math.max(0, dur - 0.2)) : data.time;
+  p.resumeTime = time;
+  p.resumeDuration = dur;
+  p.resumeKey = songPlaybackKey(s);
+  // Reflect the restored track immediately in the mini player bar and player view.
+  $('playerTitle').textContent = s.name || tr('未知歌曲');
+  $('playerArtist').textContent = `${s.artist || ''}${s.album ? ' · ' + s.album : ''}`;
+  updateNowPlayingSource(s);
+  updateFavoriteUI(false);
+  updatePlayIcons();
+  const source = songSource(s);
+  const pq = $('playerQuality');
+  if (pq && pq.dataset.source !== source) fillPlayerQuality(source);
+  if (pq) setQualitySelects(pq.value);
+  $('playTitle').dataset.songKey = '';
+  setActualQuality(null);
+  setMiniCover(s.pic || '');
+  applyCoverTheme(s);
+  loadPlayerLyrics(s);
+  syncPlayView(true);
+  updateProgressUI(audioEl());
+  pushSmtc(true);
+  renderPlayQueueIfOpen();
+  return true;
+}
+
 function setupLazyCovers(container) {
   if (!container) return;
   const prev = listCoverObservers.get(container);
@@ -558,7 +696,7 @@ function songRow(s, idx, listId) {
   return `<div class="song-row" onclick="playFrom('${listId}',${idx},event)">
     ${pic}
     <div class="song-main">
-      <div class="song-title">${esc(s.name)}</div>
+      <div class="song-title"><span class="song-title-text">${esc(s.name)}</span>${s.vip ? '<span class="vip-badge">VIP</span>' : ''}</div>
       <div class="song-meta">${esc(s.artist)} · ${esc(s.album)}${s.duration ? ' · ' + fmtDuration(s.duration) : ''}</div>
     </div>
     <div class="song-actions">
@@ -988,6 +1126,17 @@ async function parseLink() {
 }
 
 // ==================== Download ====================
+function showDownloadDoneToast(song, res, batch) {
+  const name = song.name || tr('未知歌曲');
+  const folder = res && res.path ? String(res.path).replace(/[\\/][^\\/]*$/, '') : '';
+  if (res && res.dir_fallback) {
+    toast(tr('下载完成：{name}（原下载目录无效，已自动回退）', { name }), 'ok');
+  } else if (folder && !batch) {
+    toast(tr('下载完成：{name}（已保存到 {path}）', { name, path: folder }), 'ok');
+  } else {
+    toast(tr('下载完成：{name}', { name }), 'ok');
+  }
+}
 async function downloadSong(songId, opts = {}) {
   const batch = !!(opts && opts.batch);
   if (!batch && state.tasks.some(t => t.status === 'running' && t.songId === songId && !t.mid)) {
@@ -1004,7 +1153,7 @@ async function downloadSong(songId, opts = {}) {
     task.status = 'done'; task.percent = 100;
     task.msg = `${trQuality(res.label || res.level || res.quality || '')}${res.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(res.size)}${res.warning ? ' · ' + res.warning : ''}`;
     task.path = res.path;
-    toast(res.dir_fallback ? tr('下载完成：{name}（原下载目录无效，已自动回退）', { name: song.name }) : tr('下载完成：{name}', { name: song.name }), 'ok');
+    showDownloadDoneToast(song, res, batch);
     renderTasks();
     return { ok: true, res };
   } catch (e) {
@@ -1034,14 +1183,18 @@ function renderTasks() {
     : tr('实时显示下载进度');
   if (!state.tasks.length) { el.className = 'task-list empty-state'; el.textContent = tr('暂无下载任务'); return; }
   el.className = 'task-list';
-  el.innerHTML = state.tasks.map(t => `<div class="task ${t.status}">
+  el.innerHTML = state.tasks.map(t => {
+    const folder = t.path ? t.path.replace(/[\\/][^\\/]*$/, '') : '';
+    const openBtn = folder ? ` <button type="button" class="task-link" onclick="openFolderPath(this.dataset.folder)" data-folder="${esc(folder)}">${tr('打开文件夹')}</button>` : '';
+    return `<div class="task ${t.status}">
     <div class="task-top">
       <div style="min-width:0"><div class="task-title">${esc(t.title)} <span class="muted small">${esc(t.artist || '')}</span></div>
-      <div class="task-sub">${esc(t.msg || '')}${t.path ? ' · ' + esc(t.path) : ''}</div></div>
+      <div class="task-sub">${esc(t.msg || '')}${t.path ? ' · ' + esc(t.path) : ''}${openBtn}</div></div>
       <div class="muted small">${t.status === 'done' ? tr('完成') : t.status === 'error' ? tr('失败') : (t.percent || 0) + '%'}</div>
     </div>
     <div class="progress"><i style="width:${t.status === 'done' ? 100 : (t.percent || 0)}%"></i></div>
-  </div>`).join('');
+  </div>`;
+  }).join('');
 }
 
 // ==================== Login ====================
@@ -1233,7 +1386,7 @@ async function qqDownloadSong(mid, opts = {}) {
     task.status = 'done'; task.percent = 100;
     task.msg = `${trQuality(res.label || res.quality || '')}${res.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(res.size)}${res.warning ? ' · ' + res.warning : ''}`;
     task.path = res.path;
-    toast(res.dir_fallback ? tr('下载完成：{name}（原下载目录无效，已自动回退）', { name: song.name }) : tr('下载完成：{name}', { name: song.name }), 'ok');
+    showDownloadDoneToast(song, res, batch);
     renderTasks();
     return { ok: true, res };
   } catch (e) {
@@ -1280,6 +1433,18 @@ function setDefaultDir(platform) {
   const dirs = state.defaultDirs || {};
   const input = $(platform === 'qq' ? 'setQqDir' : 'setNeDir');
   if (input) input.value = platform === 'qq' ? (dirs.qq || '') : (dirs.ne || '');
+}
+async function openFolderPath(path) {
+  const target = String(path || '').trim();
+  if (!target) { toast(tr('下载目录为空'), 'err'); return; }
+  try { await invoke('open_download_folder', { path: target }); }
+  catch (e) { toast(String(e), 'err'); }
+}
+function openDownloadDir(platform) {
+  const dirs = state.defaultDirs || {};
+  const input = $(platform === 'qq' ? 'setQqDir' : 'setNeDir');
+  const path = ((input && input.value.trim()) || (platform === 'qq' ? dirs.qq : dirs.ne) || '').trim();
+  return openFolderPath(path);
 }
 
 function renderSettings() {
@@ -1378,6 +1543,7 @@ function hiresCoverUrl(url, size = 1200) {
 const audioEl = () => $('audio');
 function songSource(s) { return s.source === 'qq' ? 'qq' : 'ne'; }
 function songKey(s) { return s.source === 'qq' ? s.mid : String(s.id); }
+function songPlaybackKey(s) { return s ? `${songSource(s)}:${songKey(s)}` : ''; }
 function songSourceName(s) { return songSource(s) === 'qq' ? tr('QQ 音乐') : tr('网易云音乐'); }
 
 // ==================== Favorites (like / unlike) ====================
@@ -1501,15 +1667,22 @@ async function pushSmtc(force = false) {
   lastSmtcPush = now;
   const s = state.player.current;
   const a = audioEl();
-  const hasMedia = !!(s && a.src);
-  const playing = hasMedia && !a.paused && !a.ended;
-  const duration = hasMedia ? (isFinite(a.duration) && a.duration > 0 ? a.duration : (Number(s.duration) || 0)) : 0;
-  const position = hasMedia && isFinite(a.currentTime) ? a.currentTime : 0;
+  const hasMedia = !!s;
+  const hasSrc = audioLoadedForCurrent();
+  const playing = hasSrc && !a.paused && !a.ended;
+  const pending = s && state.player.resumeKey === songPlaybackKey(s) ? (Number(state.player.resumeTime) || 0) : 0;
+  const duration = hasMedia
+    ? (hasSrc && isFinite(a.duration) && a.duration > 0
+        ? a.duration
+        : (Number(s.duration) || (pending ? Number(state.player.resumeDuration) || 0 : 0)))
+    : 0;
+  const srcTime = hasSrc && isFinite(a.currentTime) ? Number(a.currentTime) || 0 : 0;
+  const position = hasMedia ? (srcTime > 0 ? srcTime : pending) : 0;
   const payload = {
     title: hasMedia ? (s.name || tr('未知歌曲')) : '',
     artist: hasMedia ? (s.artist || '') : '',
     album: hasMedia ? (s.album || '') : '',
-    cover: hasMedia ? (s.pic || '') : '',
+    cover: s ? (s.pic || '') : '',
     playing,
     position: Number(position.toFixed(2)),
     duration: Number((duration || 0).toFixed(2)),
@@ -1628,9 +1801,11 @@ async function applyCoverTheme(s) {
   coverImg.onload = null; coverImg.onerror = null;
   playCoverNatural = { w: 0, h: 0 };
   fitPlayCoverFrame(0, 0);
+  const bgArt = $('playBgArt');
   if (!pic) {
     showFallback();
     coverImg.removeAttribute('src');
+    if (bgArt) bgArt.style.backgroundImage = '';
     document.documentElement.style.setProperty('--theme-rgb', DEFAULT_THEME);
     return;
   }
@@ -1638,6 +1813,7 @@ async function applyCoverTheme(s) {
   // never leave an empty/broken <img> showing a white border.
   showFallback();
   coverImg.removeAttribute('src');
+  if (bgArt) bgArt.style.backgroundImage = '';
   document.documentElement.style.setProperty('--theme-rgb', state.coverColorCache.get(pic) || DEFAULT_THEME);
   const isCurrent = () => reqId === state.player.coverReqId;
   let failures = 0;
@@ -1687,6 +1863,7 @@ async function applyCoverTheme(s) {
       if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
       coverImg.onload = null; coverImg.onerror = null;
       showCover();
+      if (bgArt) bgArt.style.backgroundImage = `url(${JSON.stringify(finalSrc)})`;
       playCoverNatural = { w: coverImg.naturalWidth || 0, h: coverImg.naturalHeight || 0 };
       fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
       let theme = state.coverColorCache.get(pic);
@@ -1705,6 +1882,7 @@ async function applyCoverTheme(s) {
       if (dataUrl) { try { state.coverDataCache.delete(usedUrl); } catch (_) {} }
       showFallback();
       coverImg.removeAttribute('src');
+      if (bgArt) bgArt.style.backgroundImage = '';
       playCoverNatural = { w: 0, h: 0 };
       fitPlayCoverFrame(0, 0);
       if (isCurrent() && !done) scheduleRetry();
@@ -1725,22 +1903,24 @@ function applyCoverFlowGlow(color) {
   if (glow) glow.style.setProperty('--cf-rgb', rgb);
 }
 
-function updateCoverFlowMeta() {
+function updateCoverFlowMeta(displayIndex) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   const n = cf.queue.length;
+  const rawIdx = Number.isInteger(displayIndex) ? displayIndex : (cf.displayIndex ?? cf.index);
+  const idx = Math.max(0, Math.min(n - 1, rawIdx));
   const count = $('coverFlowCount');
-  if (count) count.textContent = n ? `${cf.index + 1} / ${n}` : '0 / 0';
+  if (count) count.textContent = n ? `${idx + 1} / ${n}` : '0 / 0';
   const prev = $('coverFlowPrev'), next = $('coverFlowNext');
-  if (prev) prev.disabled = cf.index <= 0;
-  if (next) next.disabled = cf.index >= n - 1;
-  const s = cf.queue[cf.index] || state.player.current;
+  if (prev) prev.disabled = idx <= 0;
+  if (next) next.disabled = idx >= n - 1;
+  const s = cf.queue[idx] || state.player.current;
   if (!s) return;
   const title = $('coverFlowTitle');
   if (title) title.textContent = s.name || tr('未知歌曲');
   const sub = $('coverFlowSub');
   if (sub) sub.textContent = [s.artist, s.album].filter(Boolean).join(' · ') || tr('未知艺术家');
-  const playing = cf.index === state.player.index;
+  const playing = idx === state.player.index;
   const badge = $('coverFlowState');
   if (badge) {
     badge.textContent = playing ? tr('正在播放') : tr('单击封面播放');
@@ -1894,10 +2074,10 @@ async function loadCoverFlowArt(item, idx) {
   const applyTheme = (theme) => {
     if (!theme || item.dataset.cfLoadedPic !== token) return;
     item.style.setProperty('--cf-rgb', theme);
-    if (state.coverFlow && state.coverFlow.open && state.coverFlow.index === idx) applyCoverFlowGlow(theme);
+    if (state.coverFlow && state.coverFlow.open && (state.coverFlow.displayIndex ?? state.coverFlow.index) === idx) applyCoverFlowGlow(theme);
   };
   item.style.setProperty('--cf-rgb', cachedColor || DEFAULT_THEME);
-  if (cf.index === idx) applyCoverFlowGlow(cachedColor || DEFAULT_THEME);
+  if ((cf.displayIndex ?? cf.index) === idx) applyCoverFlowGlow(cachedColor || DEFAULT_THEME);
   if (!pic || !img) return;
   if (cachedColor) applyTheme(cachedColor);
   const hiPic = hiresCoverUrl(pic, 1200);
@@ -1966,6 +2146,10 @@ function createCoverFlowItem(idx) {
 }
 
 let cfDrag = null;
+let cfDragRaf = 0;
+function cancelCoverFlowDragRaf() {
+  if (cfDragRaf) { try { cancelAnimationFrame(cfDragRaf); } catch (_) {} cfDragRaf = 0; }
+}
 function clearCoverFlowTrack() {
   const track = $('coverFlowTrack');
   if (!track) return;
@@ -1975,6 +2159,81 @@ function clearCoverFlowTrack() {
   }
   track.innerHTML = '';
 }
+function positionCoverFlowItems(center, geom) {
+  const cf = state.coverFlow;
+  const track = $('coverFlowTrack');
+  if (!cf || !track) return -1;
+  const { size, step, spread, range } = geom;
+  const len = cf.queue.length;
+  if (!len) return 0;
+  const nearest = Math.max(0, Math.min(len - 1, Math.round(center)));
+  cf.displayIndex = nearest;
+  // Keep only a small window of cards in the DOM (visible covers plus one
+  // preloaded buffer on each side), recentred continuously while dragging.
+  const win = range + 1;
+  const lo = Math.max(0, nearest - win);
+  const hi = Math.min(len - 1, nearest + win);
+  for (const el of Array.from(track.children)) {
+    const idx = Number(el.dataset.cfIndex);
+    if (idx < lo || idx > hi) {
+      const img = el.querySelector('img');
+      if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
+      el.remove();
+    }
+  }
+  const existing = new Set(Array.from(track.children, el => Number(el.dataset.cfIndex)));
+  for (let idx = lo; idx <= hi; idx++) {
+    if (!existing.has(idx)) {
+      const el = createCoverFlowItem(idx);
+      track.appendChild(el);
+      existing.add(idx);
+      loadCoverFlowArt(el, idx);
+    }
+  }
+  for (const el of Array.from(track.children)) {
+    const idx = Number(el.dataset.cfIndex);
+    const off = idx - center;
+    const a = Math.abs(off);
+    if (el.dataset.cfNatW && el.dataset.cfNatH) fitCoverFlowFrame(el, Number(el.dataset.cfNatW), Number(el.dataset.cfNatH));
+    else fitCoverFlowFrame(el, 0, 0);
+    // Continuous interpolation between the centre slot and the side slots so
+    // covers follow the pointer/finger in real time during a drag.
+    let x, z, ry, scale, opacity;
+    if (a <= 1) {
+      x = off * step;
+      z = -a * size * 0.22;
+      ry = -56 * off;
+      scale = 1 - 0.14 * a;
+      opacity = 1 - 0.22 * a;
+    } else {
+      const sgn = off > 0 ? 1 : -1;
+      x = sgn * (step + (a - 1) * spread);
+      z = -a * size * 0.22;
+      ry = sgn > 0 ? -56 : 56;
+      scale = Math.max(0.58, 0.86 - (a - 1) * 0.075);
+      opacity = Math.max(0.28, 0.78 - (a - 1) * 0.17);
+    }
+    el.style.setProperty('--cf-x', x.toFixed(1) + 'px');
+    el.style.setProperty('--cf-z', z.toFixed(1) + 'px');
+    el.style.setProperty('--cf-ry', ry.toFixed(2) + 'deg');
+    el.style.setProperty('--cf-s', scale.toFixed(3));
+    el.style.setProperty('--cf-o', Math.max(0, Math.min(1, opacity)).toFixed(3));
+    el.style.zIndex = String(Math.round(100 - a * 10));
+    const hidden = a > range;
+    const isSel = idx === nearest;
+    el.classList.toggle('cf-hidden', hidden);
+    el.classList.toggle('selected', isSel);
+    el.classList.toggle('side', !isSel);
+    el.classList.toggle('playing', idx === state.player.index);
+    el.tabIndex = isSel ? 0 : -1;
+    if (hidden) el.setAttribute('aria-hidden', 'true'); else el.removeAttribute('aria-hidden');
+    el.setAttribute('aria-current', isSel ? 'true' : 'false');
+  }
+  const sel = track.querySelector(`.cf-item[data-cf-index="${nearest}"]`);
+  applyCoverFlowGlow(sel ? (sel.style.getPropertyValue('--cf-rgb') || DEFAULT_THEME) : DEFAULT_THEME);
+  return nearest;
+}
+
 function layoutCoverFlow() {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
@@ -1998,61 +2257,16 @@ function layoutCoverFlow() {
     range = nextRange;
   }
   cf.range = range;
-  // Keep only a small window of cards in the DOM (visible covers plus one
-  // preloaded buffer on each side). This avoids building hundreds of nodes
-  // when entering Cover Flow and lets slides animate without loading images.
-  const win = range + 1;
-  const lo = Math.max(0, cf.index - win);
-  const hi = Math.min(cf.queue.length - 1, cf.index + win);
-  for (const el of Array.from(track.children)) {
-    const idx = Number(el.dataset.cfIndex);
-    if (idx < lo || idx > hi) {
-      const img = el.querySelector('img');
-      if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
-      el.remove();
-    }
-  }
-  const existing = new Set(Array.from(track.children, el => Number(el.dataset.cfIndex)));
-  for (let idx = lo; idx <= hi; idx++) {
-    if (!existing.has(idx)) track.appendChild(createCoverFlowItem(idx));
-  }
-  const items = Array.from(track.children);
-  for (const el of items) {
-    const idx = Number(el.dataset.cfIndex);
-    const offset = idx - cf.index;
-    const a = Math.abs(offset);
-    if (el.dataset.cfNatW && el.dataset.cfNatH) fitCoverFlowFrame(el, Number(el.dataset.cfNatW), Number(el.dataset.cfNatH));
-    else fitCoverFlowFrame(el, 0, 0);
-    const x = offset === 0 ? 0 : Math.sign(offset) * (step + (a - 1) * spread);
-    const z = offset === 0 ? 0 : -a * size * 0.22;
-    const ry = offset === 0 ? 0 : (offset > 0 ? -56 : 56);
-    const scale = offset === 0 ? 1 : Math.max(0.58, 0.86 - (a - 1) * 0.075);
-    const opacity = offset === 0 ? 1 : Math.max(0.28, 0.78 - (a - 1) * 0.17);
-    el.style.setProperty('--cf-x', x.toFixed(1) + 'px');
-    el.style.setProperty('--cf-z', z.toFixed(1) + 'px');
-    el.style.setProperty('--cf-ry', ry + 'deg');
-    el.style.setProperty('--cf-s', scale.toFixed(3));
-    el.style.setProperty('--cf-o', opacity.toFixed(3));
-    el.style.zIndex = String(100 - a);
-    const hidden = a > range;
-    el.classList.toggle('cf-hidden', hidden);
-    el.classList.toggle('selected', offset === 0);
-    el.classList.toggle('side', offset !== 0);
-    el.classList.toggle('playing', idx === state.player.index);
-    el.tabIndex = offset === 0 ? 0 : -1;
-    if (hidden) el.setAttribute('aria-hidden', 'true'); else el.removeAttribute('aria-hidden');
-    el.setAttribute('aria-current', offset === 0 ? 'true' : 'false');
-    loadCoverFlowArt(el, idx);
-  }
-  const sel = track.querySelector(`.cf-item[data-cf-index="${cf.index}"]`);
-  applyCoverFlowGlow(sel ? (sel.style.getPropertyValue('--cf-rgb') || DEFAULT_THEME) : DEFAULT_THEME);
+  cf.geom = { size, step, spread, range };
+  cf.displayIndex = cf.index;
+  positionCoverFlowItems(cf.index, cf.geom);
   const navTop = stage.offsetTop + stage.clientHeight * 0.35;
   const prevBtn = $('coverFlowPrev'), nextBtn = $('coverFlowNext');
   if (prevBtn) prevBtn.style.top = navTop + 'px';
   if (nextBtn) nextBtn.style.top = navTop + 'px';
   const flow = $('coverFlow');
   if (flow) flow.classList.toggle('cf-paused', !audioEl().src || audioEl().paused);
-  updateCoverFlowMeta();
+  updateCoverFlowMeta(cf.index);
   syncCoverFlowLyric();
 }
 
@@ -2071,6 +2285,8 @@ function openCoverFlow() {
   cf.open = true;
   cf.size = 0;
   cf.dragJustEnded = 0;
+  cf.displayIndex = cf.index;
+  cf.geom = null;
   cf.sliding = false;
   cf.slideTarget = cf.index;
   cf.slideToken = (cf.slideToken || 0) + 1;
@@ -2085,6 +2301,7 @@ function openCoverFlow() {
   if (pvNow) pvNow.classList.remove('controls-idle');
   clearCoverFlowSlideAnims();
   cfDrag = null;
+  cancelCoverFlowDragRaf();
   const ae = document.activeElement;
   if (ae && ae !== document.body && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) {
     try { ae.blur(); } catch (_) {}
@@ -2107,6 +2324,7 @@ function closeCoverFlow() {
   cf.open = false;
   cancelCoverFlowSlide();
   cfDrag = null;
+  cancelCoverFlowDragRaf();
   const flow = $('coverFlow');
   if (flow) flow.classList.add('hidden');
   if (flow) flow.classList.remove('cf-dragging');
@@ -2167,46 +2385,90 @@ async function playCoverFlowSelection() {
   await playQueueIndex(idx);
 }
 
+function applyCoverFlowLiveDrag() {
+  cfDragRaf = 0;
+  const cf = state.coverFlow;
+  if (!cf || !cf.open || !cfDrag || !cfDrag.active) return;
+  const geom = cf.geom;
+  const len = cf.queue.length;
+  if (!geom || !len) return;
+  const unit = Math.max(110, geom.size * 0.5);
+  let center = cf.index - cfDrag.dx / unit;
+  const maxCenter = len - 1;
+  if (center < 0) center *= 0.35;
+  else if (center > maxCenter) center = maxCenter + (center - maxCenter) * 0.35;
+  cfDrag.center = center;
+  const prevDisplay = cf.displayIndex;
+  const nearest = positionCoverFlowItems(center, geom);
+  if (nearest !== prevDisplay) updateCoverFlowMeta(nearest);
+}
+function scheduleCoverFlowLiveDrag() {
+  if (cfDragRaf) return;
+  cfDragRaf = requestAnimationFrame(applyCoverFlowLiveDrag);
+}
+
 function onCoverFlowPointerDown(e) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   cancelCoverFlowSlide();
+  cancelCoverFlowDragRaf();
   const now = performance.now();
-  cfDrag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, dx: 0, active: false, lastX: e.clientX, lastT: now, lastMoveT: now, vel: 0 };
+  cfDrag = {
+    id: e.pointerId, startX: e.clientX, startY: e.clientY, dx: 0,
+    active: false, lastX: e.clientX, lastT: now, lastMoveT: now, vel: 0,
+    center: cf.index,
+  };
 }
 
 function onCoverFlowPointerMove(e) {
   if (!cfDrag || e.pointerId !== cfDrag.id) return;
-  const dx = e.clientX - cfDrag.startX;
+  let dx = e.clientX - cfDrag.startX;
   const dy = e.clientY - cfDrag.startY;
   if (!cfDrag.active) {
     if (Math.abs(dx) < 8) return;
     if (Math.abs(dy) > Math.abs(dx) * 1.1) { cfDrag = null; return; }
     cfDrag.active = true;
+    // Re-anchor at the activation point so live movement starts smoothly with
+    // no 8px jump; covers now follow the pointer/finger in real time.
+    cfDrag.startX = e.clientX;
+    cfDrag.startY = e.clientY;
+    dx = 0;
     cfDrag.lastX = e.clientX;
     cfDrag.lastT = performance.now();
+    cfDrag.lastMoveT = cfDrag.lastT;
+    cfDrag.vel = 0;
     const stage = $('coverFlowStage');
     const flow = $('coverFlow');
     if (stage && stage.setPointerCapture) { try { stage.setPointerCapture(e.pointerId); } catch (_) {} }
     if (flow) flow.classList.add('cf-dragging');
+  } else {
+    const now = performance.now();
+    const dt = Math.max(1, now - cfDrag.lastT);
+    const instV = (e.clientX - cfDrag.lastX) / dt; // px per ms
+    cfDrag.vel = cfDrag.vel * 0.6 + instV * 0.4;
+    cfDrag.lastX = e.clientX;
+    cfDrag.lastT = now;
+    cfDrag.lastMoveT = now;
+    cfDrag.dx = dx;
+    scheduleCoverFlowLiveDrag();
   }
   if (e.cancelable) e.preventDefault();
-  const now = performance.now();
-  const dt = Math.max(1, now - cfDrag.lastT);
-  const instV = (e.clientX - cfDrag.lastX) / dt; // px per ms
-  cfDrag.vel = cfDrag.vel * 0.6 + instV * 0.4;
-  cfDrag.lastX = e.clientX;
-  cfDrag.lastT = now;
-  cfDrag.lastMoveT = now;
-  cfDrag.dx = dx;
 }
 
 function endCoverFlowDrag(e) {
   if (!cfDrag) return;
   if (e && e.pointerId !== undefined && e.pointerId !== cfDrag.id) return;
+  // Touch pointers have implicit capture on the pressed cover; when the drag
+  // moves capture to the stage, the child's bubbling lostpointercapture must
+  // not end the gesture.
+  if (e && e.type === 'lostpointercapture') {
+    const stageEl = $('coverFlowStage');
+    if (stageEl && e.target !== stageEl) return;
+  }
   const drag = cfDrag;
   cfDrag = null;
+  cancelCoverFlowDragRaf();
   const stage = $('coverFlowStage');
   if (stage && stage.releasePointerCapture && stage.hasPointerCapture && stage.hasPointerCapture(drag.id)) {
     try { stage.releasePointerCapture(drag.id); } catch (_) {}
@@ -2217,18 +2479,23 @@ function endCoverFlowDrag(e) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
   cf.dragJustEnded = performance.now();
-  // Swipe strength = distance + flick momentum. Covers themselves never move
-  // with the cursor; releasing snaps forward by the corresponding count.
+  const geom = cf.geom || { size: cf.size || 300, step: (cf.size || 300) * 0.64, spread: (cf.size || 300) * 0.30, range: cf.range || 3 };
+  const unit = Math.max(110, geom.size * 0.5);
+  const len = cf.queue.length;
+  if (!len) return;
   const dx = drag.dx;
-  if (Math.abs(dx) < 30) return;
-  const size = cf.size || 300;
-  const unit = Math.max(110, size * 0.5);
   const idle = performance.now() - drag.lastMoveT;
-  const speed = idle <= 160 ? Math.abs(drag.vel) : 0;
-  const momentum = Math.max(0, speed - 0.6) * 110;
-  const effective = Math.abs(dx) + momentum;
-  const count = Math.min(8, Math.max(1, Math.round(effective / unit)));
-  setCoverFlowIndex(cf.index + (dx < 0 ? count : -count));
+  const speed = idle <= 160 ? drag.vel : 0;
+  const extraPx = Math.max(0, Math.abs(speed) - 0.5) * 120;
+  const momentum = speed === 0 ? 0 : (-Math.sign(speed)) * extraPx / unit;
+  let targetFloat = (cf.index - dx / unit) + momentum;
+  if (Math.abs(dx) < 12 && Math.abs(momentum) < 0.3) targetFloat = cf.index;
+  const target = Math.max(0, Math.min(len - 1, Math.round(targetFloat)));
+  if (target !== cf.index) {
+    setCoverFlowIndex(target);
+  } else {
+    layoutCoverFlow();
+  }
 }
 
 // ---------- Full player view ----------
@@ -2245,6 +2512,21 @@ function playerControlsIdleAllowed() {
 function stopPlayerControlsIdleTimer() {
   if (playIdleTimer) { clearTimeout(playIdleTimer); playIdleTimer = null; }
 }
+function updateIdleSpectrumShift() {
+  const pv = $('playView'), row = document.querySelector('.play-control-row'), prog = document.querySelector('.play-progress-row'), controls = document.querySelector('.play-controls'), spec = document.querySelector('.play-spectrum-wrap');
+  if (!pv || !row || !controls) return;
+  const cs = getComputedStyle(controls);
+  const gap = parseFloat(cs.rowGap) || 0;
+  const padBottom = parseFloat(cs.paddingBottom) || 0;
+  const specMargin = spec ? (parseFloat(getComputedStyle(spec).marginBottom) || 0) : 0;
+  const rowH = row.getBoundingClientRect().height;
+  const progH = prog ? prog.getBoundingClientRect().height : 0;
+  // Both the control row and the progress row fade out when idle; slide the
+  // spectrum all the way down across their combined space and the bottom
+  // padding so its lower edge sits flush against the bottom of the window.
+  const shift = Math.max(0, Math.round(rowH + progH + gap * 2 + padBottom + specMargin));
+  pv.style.setProperty('--idle-spectrum-shift', shift + 'px');
+}
 function resetPlayerControlsIdleTimer() {
   stopPlayerControlsIdleTimer();
   if (!playerControlsIdleAllowed()) return;
@@ -2253,6 +2535,7 @@ function resetPlayerControlsIdleTimer() {
     if (!playerControlsIdleAllowed()) return;
     const pv = $('playView');
     if (pv) pv.classList.add('controls-idle');
+    updateIdleSpectrumShift();
   }, PLAY_CONTROLS_IDLE_MS);
 }
 function wakePlayerControls() {
@@ -2286,6 +2569,7 @@ function openPlayerView() {
 function closePlayerView() {
   closeCoverFlow();
   stopPlayerControlsIdleTimer();
+  cancelSpectrumDecay();
   $('playView').classList.remove('controls-idle');
   $('playView').classList.add('hidden');
   $('playQueuePanel').classList.add('hidden');
@@ -2313,7 +2597,7 @@ function renderPlayQueue() {
   if (!list.length) { box.innerHTML = `<div class="play-queue-empty">${tr('播放列表为空')}</div>`; setupLazyCovers(box); return; }
   box.innerHTML = list.map((s, i) => `<button class="play-queue-item ${i === state.player.index ? 'active' : ''}" onclick="playQueueIndex(${i})">
     ${s.pic ? `<img class="lazy-cover" alt="" data-cover-src="${esc(s.pic)}" decoding="async">` : '<div class="play-queue-cover"></div>'}
-    <div class="play-queue-main"><div class="play-queue-name">${esc(s.name || tr('未知歌曲'))}</div><div class="play-queue-artist">${esc(s.artist || '')}</div></div>
+    <div class="play-queue-main"><div class="play-queue-name"><span class="play-queue-name-text">${esc(s.name || tr('未知歌曲'))}</span>${s.vip ? '<span class="vip-badge">VIP</span>' : ''}</div><div class="play-queue-artist">${esc(s.artist || '')}</div></div>
     <div class="play-queue-dur">${s.duration ? fmtDuration(Number(s.duration)) : ''}</div>
   </button>`).join('');
   setupLazyCovers(box);
@@ -2342,6 +2626,9 @@ function syncPlayView(forceMeta = false) {
   const s = state.player.current;
   const a = audioEl();
   updateNowPlayingSource(s);
+  const hasVip = !!(s && s.vip);
+  const pvip = $('playerVipBadge'); if (pvip) pvip.classList.toggle('hidden', !hasVip);
+  const plvip = $('playVipBadge'); if (plvip) plvip.classList.toggle('hidden', !hasVip);
   if (s) {
     const key = `${songSource(s)}:${songKey(s)}`;
     if (forceMeta || $('playTitle').dataset.songKey !== key) {
@@ -2361,14 +2648,29 @@ function syncPlayView(forceMeta = false) {
   if (state.coverFlow && state.coverFlow.open) refreshCoverFlowPlaying();
 }
 function updateProgressUI(a) {
-  const d = isFinite(a.duration) ? a.duration : 0;
-  const cur = Number(a.currentTime) || 0;
-  const pct = d ? (cur / d * 100) : 0;
+  const hasSrc = audioLoadedForCurrent();
+  let d = hasSrc && isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+  let cur = hasSrc ? (Number(a.currentTime) || 0) : 0;
+  if (!hasSrc || !d) {
+    const s = state.player.current;
+    if (s) {
+      const pending = state.player.resumeKey === songPlaybackKey(s);
+      const pendingTime = pending ? (Number(state.player.resumeTime) || 0) : 0;
+      if (!d) d = Number(s.duration) || (pending ? (Number(state.player.resumeDuration) || 0) : 0);
+      if (!hasSrc) cur = pendingTime;
+      else if (pending) cur = pendingTime;
+      if (d > 0) cur = Math.min(cur, d);
+    }
+  }
+  const pct = d > 0 ? (cur / d * 100) : 0;
   // The range inputs use step 0.1; write only when the sanitized value changes.
   const pctVal = Math.round(pct * 10) / 10;
-  const pb = $('progressBar'), pp = $('playProgress');
-  if (pb && pb._lastPct !== pctVal) { pb._lastPct = pctVal; pb.value = pctVal; }
-  if (pp && pp._lastPct !== pctVal) { pp._lastPct = pctVal; pp.value = pctVal; }
+  const pctCss = pct.toFixed(2) + '%';
+  for (const el of [$('progressBar'), $('playProgress')]) {
+    if (!el) continue;
+    if (el._lastPct !== pctVal) { el._lastPct = pctVal; el.value = pctVal; }
+    if (el._lastPctCss !== pctCss) { el._lastPctCss = pctCss; el.style.setProperty('--pct', pctCss); }
+  }
   const curStr = fmtDuration(cur), durStr = fmtDuration(d);
   const tc = $('timeCur'); if (tc && tc.textContent !== curStr) tc.textContent = curStr;
   const td = $('timeDur'); if (td && td.textContent !== durStr) td.textContent = durStr;
@@ -2469,7 +2771,9 @@ function renderPlayLyrics() {
 }
 function scrollLyricIntoCenter(box, el, smooth = true) {
   if (!box || !el) return;
-  const target = el.offsetTop - (box.clientHeight / 2) + (el.clientHeight / 2);
+  // Keep the active line near the top of the lyrics area (about one previous
+  // line group above it), matching the reference player layout.
+  const target = el.offsetTop - box.clientHeight * 0.14;
   box.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' });
 }
 function syncPlayLyrics() {
@@ -2478,7 +2782,7 @@ function syncPlayLyrics() {
   if (!box || !lines.length) return;
   // Strict synchronization against the media clock: no artificial look-ahead,
   // so line activation and per-word progress land on their exact timestamps.
-  const cur = Math.max(0, Number(audioEl().currentTime) || 0);
+  const cur = playbackClockTime();
   let idx = -1;
   for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur) idx = i; else break; }
   const lineEls = state.player.lyricEls || [];
@@ -2603,7 +2907,7 @@ function syncCoverFlowLyric(force = false) {
     return;
   }
   el.classList.remove('hidden');
-  const cur = Math.max(0, Number(audioEl().currentTime) || 0);
+  const cur = playbackClockTime();
   let idx = -1;
   for (let i = 0; i < lines.length; i++) { if ((Number(lines[i].time) || 0) <= cur) idx = i; else break; }
   const lineChanged = force || cf.lyricLinesRef !== lines || cf.lyricLine !== idx;
@@ -2724,9 +3028,12 @@ function onPlayerLyricWheel(e) {
   }
 }
 
-// ---------- Realtime left/right channel spectrum ----------
-const SPECTRUM_RIGHT_OPACITY = 0.55;
-const SPECTRUM_RIGHT_SCALE = 1.12;
+// ---------- Realtime left/right channel spectrum (QQ Music style) ----------
+const SPECTRUM_FRONT_SCALE = 0.82;
+const SPECTRUM_RIGHT_OPACITY = 0.50;
+const SPECTRUM_BACK_OPACITY = 0.42;
+const SPECTRUM_BACK_SCALE = 1.22;
+const SPECTRUM_DECAY_TAU = 0.15;
 function spectrumSettingEnabled() {
   return !(state.settings && state.settings.spectrum_enabled === false);
 }
@@ -2791,6 +3098,7 @@ function ensureSpectrumAudioGraph() {
       const n = sp.bands;
       sp.curL = new Float32Array(n);
       sp.curR = new Float32Array(n);
+      sp.curB = new Float32Array(n);
       sp.targetL = new Float32Array(n);
       sp.targetR = new Float32Array(n);
     }
@@ -2803,6 +3111,7 @@ function applySpectrumSetting() {
   const enabled = spectrumSettingEnabled();
   wrap.classList.toggle('hidden', !enabled);
   if (!enabled) {
+    cancelSpectrumDecay();
     const sp = spectrumState;
     if (sp.ctx2d && sp.canvas) { try { sp.ctx2d.clearRect(0, 0, sp.canvas.width, sp.canvas.height); } catch (_) {} }
     return;
@@ -2839,8 +3148,8 @@ function fillSpectrumArea(ctx, vals, cw, ch, color, alpha, scale = 1) {
   const n = vals.length;
   if (!n) return;
   const inset = 2;
-  const baseY = ch - 3;
-  const maxH = Math.max(4, ch - 8);
+  const baseY = ch;
+  const maxH = Math.max(4, ch - 4);
   const step = (cw - inset * 2) / (n - 1 || 1);
   const pts = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -2861,7 +3170,30 @@ function fillSpectrumArea(ctx, vals, cw, ch, color, alpha, scale = 1) {
   ctx.fillStyle = alpha >= 0.999 ? `rgb(${color})` : `rgba(${color}, ${alpha})`;
   ctx.fill();
 }
+function renderSpectrumFrame(ctx, cw, ch) {
+  const sp = spectrumState;
+  const color = spectrumThemeRgb();
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.fillStyle = `rgba(${color}, .18)`;
+  ctx.fillRect(2, ch - 1, cw - 4, 1);
+  if (!sp.curL) return;
+  // QQ Music style: a slowly moving, taller translucent back silhouette with
+  // the brighter stereo wave in front. Both ends fade symmetrically via the
+  // wrap's horizontal mask, so the wave keeps its rolling shape edge to edge.
+  if (sp.curB) fillSpectrumArea(ctx, sp.curB, cw, ch, color, SPECTRUM_BACK_OPACITY, SPECTRUM_BACK_SCALE);
+  if (sp.curR) fillSpectrumArea(ctx, sp.curR, cw, ch, color, SPECTRUM_RIGHT_OPACITY, SPECTRUM_FRONT_SCALE);
+  fillSpectrumArea(ctx, sp.curL, cw, ch, color, 1, SPECTRUM_FRONT_SCALE);
+}
+function cancelSpectrumDecay() {
+  const sp = spectrumState;
+  sp.decayActive = false;
+  if (sp.decayRaf) {
+    try { cancelAnimationFrame(sp.decayRaf); } catch (_) {}
+    sp.decayRaf = 0;
+  }
+}
 function drawPlaySpectrumIdle() {
+  cancelSpectrumDecay();
   if (!spectrumSettingEnabled()) return;
   const pv = $('playView');
   if (!pv || pv.classList.contains('hidden')) return;
@@ -2871,9 +3203,56 @@ function drawPlaySpectrumIdle() {
   ctx.clearRect(0, 0, cw, ch);
   const color = spectrumThemeRgb();
   ctx.fillStyle = `rgba(${color}, .22)`;
-  ctx.fillRect(2, ch - 3, cw - 4, 1);
+  ctx.fillRect(2, ch - 1, cw - 4, 1);
   if (sp.curL) sp.curL.fill(0);
   if (sp.curR) sp.curR.fill(0);
+  if (sp.curB) sp.curB.fill(0);
+}
+// When the song is paused the wave keeps falling smoothly toward the baseline
+// instead of vanishing in a single frame.
+function startSpectrumPauseDecay() {
+  if (!spectrumSettingEnabled()) return;
+  const sp = spectrumState;
+  cancelSpectrumDecay();
+  const pv = $('playView');
+  if (!pv || pv.classList.contains('hidden') || (state.coverFlow && state.coverFlow.open)) { drawPlaySpectrumIdle(); return; }
+  if (!sp.curL || !sp.curR || !sp.curB) { drawPlaySpectrumIdle(); return; }
+  let initialMax = 0;
+  for (let i = 0; i < sp.curL.length; i++) {
+    initialMax = Math.max(initialMax, sp.curL[i], sp.curR[i], sp.curB[i]);
+  }
+  if (initialMax < 0.012) { drawPlaySpectrumIdle(); return; }
+  sp.decayActive = true;
+  let last = performance.now();
+  const step = (now) => {
+    if (!sp.decayActive) { sp.decayRaf = 0; return; }
+    const a = audioEl();
+    const pvNow = $('playView');
+    if ((a.src && !a.paused && !a.ended) || !spectrumSettingEnabled() || !pvNow || pvNow.classList.contains('hidden')
+        || (state.coverFlow && state.coverFlow.open)) {
+      sp.decayActive = false; sp.decayRaf = 0; return;
+    }
+    const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+    last = now;
+    const k = 1 - Math.exp(-dt / SPECTRUM_DECAY_TAU);
+    let maxVal = 0;
+    for (let i = 0; i < sp.curL.length; i++) {
+      sp.curL[i] -= sp.curL[i] * k;
+      sp.curR[i] -= sp.curR[i] * k;
+      sp.curB[i] -= sp.curB[i] * k;
+      if (sp.curL[i] > maxVal) maxVal = sp.curL[i];
+      if (sp.curR[i] > maxVal) maxVal = sp.curR[i];
+      if (sp.curB[i] > maxVal) maxVal = sp.curB[i];
+    }
+    if (maxVal < 0.012) {
+      sp.decayActive = false; sp.decayRaf = 0;
+      drawPlaySpectrumIdle();
+      return;
+    }
+    if (ensureSpectrumCanvas()) renderSpectrumFrame(sp.ctx2d, sp.w, sp.h);
+    sp.decayRaf = requestAnimationFrame(step);
+  };
+  sp.decayRaf = requestAnimationFrame(step);
 }
 function updatePlaySpectrum() {
   if (!spectrumSettingEnabled()) return;
@@ -2883,13 +3262,17 @@ function updatePlaySpectrum() {
   if (!ensureSpectrumCanvas()) return;
   const sp = spectrumState, ctx = sp.ctx2d, cw = sp.w, ch = sp.h;
   const a = audioEl();
-  if (!a.src || a.paused || a.ended) { drawPlaySpectrumIdle(); return; }
+  if (!a.src || a.paused || a.ended) {
+    if (!sp.decayActive) drawPlaySpectrumIdle();
+    return;
+  }
+  if (sp.decayActive) cancelSpectrumDecay();
   if (!sp.sourceNode) ensureSpectrumAudioGraph();
-  if (!sp.analyserL || !sp.analyserR || !sp.curL || !sp.freqL || !sp.freqR) {
+  if (!sp.analyserL || !sp.analyserR || !sp.curL || !sp.curR || !sp.curB || !sp.freqL || !sp.freqR) {
     // AudioContext may still be resuming; keep a clean baseline in the meantime.
     ctx.clearRect(0, 0, cw, ch);
     ctx.fillStyle = `rgba(${spectrumThemeRgb()}, .2)`;
-    ctx.fillRect(2, ch - 3, cw - 4, 1);
+    ctx.fillRect(2, ch - 1, cw - 4, 1);
     return;
   }
   try {
@@ -2901,7 +3284,7 @@ function updatePlaySpectrum() {
   const binHz = (sp.ctx.sampleRate / 2) / binCount;
   const fMin = 35, fMax = Math.min(14000, sp.ctx.sampleRate * 0.45);
   const logSpan = Math.log(fMax / fMin);
-  const curL = sp.curL, curR = sp.curR;
+  const curL = sp.curL, curR = sp.curR, curB = sp.curB;
   const fl = sp.freqL, fr = sp.freqR;
   for (let i = 0; i < bands; i++) {
     const f0 = fMin * Math.exp(logSpan * (i / bands));
@@ -2914,44 +3297,63 @@ function updatePlaySpectrum() {
       if (vL > maxL) maxL = vL;
       if (vR > maxR) maxR = vR;
     }
-    if (i === 0 || i === bands - 1) {
-      curL[i] = 0;
-      curR[i] = 0;
-      continue;
-    }
-    // Smoothly taper both ends to exactly zero so the wave settles onto the
-    // baseline instead of being cut off at the canvas edges.
-    const taper = Math.pow(Math.sin(Math.PI * i / (bands - 1)), 0.72);
-    const normL = Math.max(0, Math.min(1, (maxL + 88) / 68));
-    const normR = Math.max(0, Math.min(1, (maxR + 88) / 68));
-    const tL = Math.pow(normL, 0.75) * taper;
-    const tR = Math.pow(normR, 0.75) * taper;
-    curL[i] += (tL - curL[i]) * (tL > curL[i] ? 0.50 : 0.12);
-    curR[i] += (tR - curR[i]) * (tR > curR[i] ? 0.50 : 0.12);
+    // Broad, slow-rolling gain shape closer to QQ Music: moderate expansion
+    // of the dB range keeps gentle ripple detail without a domed silhouette
+    // (the fade at both ends is handled symmetrically by the CSS mask).
+    const normL = Math.max(0, Math.min(1, (maxL + 84) / 66));
+    const normR = Math.max(0, Math.min(1, (maxR + 84) / 66));
+    const tL = Math.pow(normL, 0.82);
+    const tR = Math.pow(normR, 0.82);
+    curL[i] += (tL - curL[i]) * (tL > curL[i] ? 0.36 : 0.085);
+    curR[i] += (tR - curR[i]) * (tR > curR[i] ? 0.36 : 0.085);
+    const tB = Math.max(tL, tR);
+    curB[i] += (tB - curB[i]) * (tB > curB[i] ? 0.12 : 0.04);
   }
-  const color = spectrumThemeRgb();
-  ctx.clearRect(0, 0, cw, ch);
-  ctx.fillStyle = `rgba(${color}, .18)`;
-  ctx.fillRect(2, ch - 3, cw - 4, 1);
-  // Right channel drawn behind at a slightly lower opacity (with a small
-  // visual lift so its contour stays visible around the left channel even
-  // when the two stereo curves are close); left channel drawn in front at
-  // 100% opacity as the solid primary wave.
-  fillSpectrumArea(ctx, curR, cw, ch, color, SPECTRUM_RIGHT_OPACITY, SPECTRUM_RIGHT_SCALE);
-  fillSpectrumArea(ctx, curL, cw, ch, color, 1, 1);
+  renderSpectrumFrame(ctx, cw, ch);
 }
 function seekToTime(t) {
   const a = audioEl();
-  if (!a.src || !isFinite(a.duration)) return;
+  if (!audioLoadedForCurrent() || !isFinite(a.duration)) {
+    const s = state.player.current;
+    if (!audioLoadedForCurrent() && s) {
+      const total = Number(s.duration) || Number(state.player.resumeDuration) || 0;
+      if (total <= 0) return;
+      state.player.resumeKey = songPlaybackKey(s);
+      state.player.resumeDuration = total;
+      state.player.resumeTime = Math.max(0, Math.min(total, Number(t) || 0));
+      updateProgressUI(a);
+      syncPlayLyrics();
+      syncCoverFlowLyric();
+      pushSmtc(true);
+      savePlaybackSession(true);
+    }
+    return;
+  }
   a.currentTime = Math.max(0, Math.min(a.duration, Number(t) || 0));
   updateProgressUI(a);
   syncPlayLyrics();
   syncCoverFlowLyric();
   pushSmtc(true);
+  savePlaybackSession(true);
 }
 function seekAudioBy(delta) {
   const a = audioEl();
-  if (!a.src) return;
+  if (!audioLoadedForCurrent()) {
+    const s = state.player.current;
+    if (!s) return;
+    const total = Number(s.duration) || Number(state.player.resumeDuration) || 0;
+    if (total <= 0) return;
+    const cur = state.player.resumeKey === songPlaybackKey(s) ? (Number(state.player.resumeTime) || 0) : 0;
+    state.player.resumeKey = songPlaybackKey(s);
+    state.player.resumeDuration = total;
+    state.player.resumeTime = Math.max(0, Math.min(total, cur + delta));
+    updateProgressUI(a);
+    syncPlayLyrics();
+    syncCoverFlowLyric();
+    pushSmtc(true);
+    savePlaybackSession(true);
+    return;
+  }
   const cur = Number(a.currentTime) || 0;
   const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
   const target = Math.max(0, Math.min(dur || Infinity, cur + delta));
@@ -2960,6 +3362,7 @@ function seekAudioBy(delta) {
   syncPlayLyrics();
   syncCoverFlowLyric();
   pushSmtc(true);
+  savePlaybackSession(true);
 }
 // Player-view keyboard shortcuts: L / Z toggle favorite, Space toggles
 // play/pause of the current song.  ArrowLeft / ArrowRight seek ±5s in the
@@ -3023,13 +3426,20 @@ async function playCurrent(keepTime = false) {
   state.player.current = s;
   const reqId = ++state.player.playReqId;
   const a = audioEl();
-  const resumeAt = keepTime ? (Number(a.currentTime) || 0) : 0;
+  const playbackKey = songPlaybackKey(s);
+  const pendingTime = state.player.resumeKey === playbackKey ? (Number(state.player.resumeTime) || 0) : 0;
+  const currentSrcTime = keepTime && a.src ? (Number(a.currentTime) || 0) : 0;
+  const resumeAt = keepTime ? (currentSrcTime || pendingTime) : pendingTime;
+  if (state.player.resumeKey !== playbackKey) {
+    state.player.resumeTime = 0; state.player.resumeKey = ''; state.player.resumeDuration = 0;
+  }
   // Stop the previous track before requesting the new URL.  If the request
   // fails, nothing from the previous song may keep playing in the background.
   a.onloadedmetadata = null;
   a.pause();
   a.removeAttribute('src');
   a.load();
+  state.player.loadedKey = '';
   a.loop = state.player.mode === 'single';
   $('playerTitle').textContent = s.name || tr('未知歌曲');
   $('playerArtist').textContent = `${s.artist || ''}${s.album ? ' · ' + s.album : ''}`;
@@ -3038,6 +3448,7 @@ async function playCurrent(keepTime = false) {
   updatePlayIcons();
   updateProgressUI(a);
   pushSmtc(true);
+  savePlaybackSession(true);
   setMiniCover(s.pic || '');
   const source = songSource(s);
   if ($('playerQuality').dataset.source !== source) fillPlayerQuality(source);
@@ -3075,12 +3486,17 @@ async function playCurrent(keepTime = false) {
     a.onloadedmetadata = () => {
       if (reqId !== state.player.playReqId) return;
       ensureSpectrumAudioGraph();
-      if (keepTime && resumeAt > 0) {
+      if (resumeAt > 0) {
         try {
           const d = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
           a.currentTime = d ? Math.min(resumeAt, Math.max(0, d - 0.05)) : resumeAt;
         } catch (_) {}
       }
+      if (state.player.resumeKey === playbackKey) {
+        state.player.resumeTime = 0; state.player.resumeKey = ''; state.player.resumeDuration = 0;
+      }
+      updateProgressUI(a);
+      savePlaybackSession(true);
       a.play().catch((err) => {
         if (reqId !== state.player.playReqId) return;
         if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) return;
@@ -3088,6 +3504,7 @@ async function playCurrent(keepTime = false) {
       });
     };
     a.src = info.url; a.load();
+    state.player.loadedKey = playbackKey;
     setActualQuality(info);
     pushSmtc(true);
     const qText = trQuality(info.label || info.quality || '');
@@ -3098,15 +3515,17 @@ async function playCurrent(keepTime = false) {
     a.pause();
     a.removeAttribute('src');
     a.load();
+    state.player.loadedKey = '';
     setActualQuality('error');
     updatePlayIcons();
     updateProgressUI(a);
     pushSmtc(true);
+    savePlaybackSession(true);
     toast(tr('播放失败：{err}', { err: e }), 'err');
   }
 }
 
-function togglePlay() { const a = audioEl(); if (!a.src) { if (state.player.queue.length) playCurrent(false); return; } warmSpectrumAudio(); if (a.paused) a.play().catch(() => {}); else a.pause(); }
+function togglePlay() { const a = audioEl(); if (!audioLoadedForCurrent()) { if (state.player.queue.length) playCurrent(false); return; } warmSpectrumAudio(); if (a.paused) a.play().catch(() => {}); else a.pause(); }
 function currentQueueIndex() {
   const len = state.player.queue.length;
   const idx = Number(state.player.index);
@@ -3142,6 +3561,7 @@ function stopAtQueueEnd(notify = false) {
   updateProgressUI(a);
   renderPlayQueueIfOpen();
   pushSmtc(true);
+  savePlaybackSession(true);
   if (notify) toast(tr('已播放到列表末尾'));
 }
 // `fromEnded` is true when called by the audio `ended` event (auto-advance).
@@ -3209,6 +3629,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   renderAccountArea();
   syncPlayerStaticTexts();
   setActualQuality(null);
+  restorePlaybackSession();
   loadAppVersion();
   document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
   $('sidebarLoginBtn').addEventListener('click', () => switchView('account'));
@@ -3261,8 +3682,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
     if (state.coverFlow && state.coverFlow.open) { layoutCoverFlow(); syncCoverFlowLyric(true); }
     if (!$('playView').classList.contains('hidden')) {
+      if ($('playView').classList.contains('controls-idle')) updateIdleSpectrumShift();
       if (!audioEl().paused && !(state.coverFlow && state.coverFlow.open)) updatePlaySpectrum();
-      else if (audioEl().paused) drawPlaySpectrumIdle();
+      else if (audioEl().paused && !spectrumState.decayActive) drawPlaySpectrumIdle();
     }
   });
 
@@ -3287,11 +3709,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
     if (cfOpen && !cfLyricLoopStarted) syncCoverFlowLyric();
     pushSmtc(false);
+    savePlaybackSession(false);
   });
-  a.addEventListener('play', () => { updatePlayIcons(); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); ensureSpectrumAudioGraph(); updatePlaySpectrum(); startPlayerLoop(); pushSmtc(true); });
-  a.addEventListener('pause', () => { updatePlayIcons(); syncCoverFlowLyric(); drawPlaySpectrumIdle(); pushSmtc(true); });
+  a.addEventListener('play', () => { updatePlayIcons(); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); ensureSpectrumAudioGraph(); cancelSpectrumDecay(); updatePlaySpectrum(); startPlayerLoop(); pushSmtc(true); savePlaybackSession(true); });
+  a.addEventListener('pause', () => { updatePlayIcons(); syncCoverFlowLyric(); startSpectrumPauseDecay(); pushSmtc(true); savePlaybackSession(true); });
   a.addEventListener('ended', () => { nextSong(true); });
-  a.addEventListener('loadedmetadata', () => { syncPlayView(false); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); });
+  a.addEventListener('loadedmetadata', () => { syncPlayView(false); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); savePlaybackSession(true); });
   a.addEventListener('durationchange', () => { updateProgressUI(a); pushSmtc(true); });
   a.addEventListener('seeking', () => { updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); });
   a.addEventListener('error', () => {
@@ -3302,16 +3725,44 @@ window.addEventListener('DOMContentLoaded', async () => {
     try { a.pause(); } catch (_) {}
     a.removeAttribute('src');
     a.load();
+    state.player.loadedKey = '';
     setActualQuality('error');
     updatePlayIcons();
     updateProgressUI(a);
     pushSmtc(true);
     toast(tr('播放失败：{err}', { err: tr('音频加载失败') }), 'err');
   });
-  a.addEventListener('seeked', () => { updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); });
-  const seekByPct = (v) => { const d = a.duration || 0; if (!d) return; a.currentTime = d * (Number(v) / 100); updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); };
+  a.addEventListener('seeked', () => { updateProgressUI(a); syncPlayLyrics(); syncCoverFlowLyric(); pushSmtc(true); savePlaybackSession(true); });
+  const seekByPct = (v) => {
+    const loaded = audioLoadedForCurrent();
+    const d = loaded ? (a.duration || 0) : 0;
+    if (d) {
+      a.currentTime = d * (Number(v) / 100);
+      updateProgressUI(a);
+      syncPlayLyrics();
+      syncCoverFlowLyric();
+      pushSmtc(true);
+      savePlaybackSession(true);
+      return;
+    }
+    const s = state.player.current;
+    if (loaded || !s) return;
+    const total = Number(s.duration) || Number(state.player.resumeDuration) || 0;
+    if (total <= 0) return;
+    state.player.resumeKey = songPlaybackKey(s);
+    state.player.resumeDuration = total;
+    state.player.resumeTime = Math.max(0, Math.min(total, total * (Number(v) / 100)));
+    updateProgressUI(a);
+    syncPlayLyrics();
+    syncCoverFlowLyric();
+    pushSmtc(true);
+    savePlaybackSession(true);
+  };
   $('progressBar').addEventListener('input', (e) => seekByPct(e.target.value));
   $('playProgress').addEventListener('input', (e) => seekByPct(e.target.value));
+  window.addEventListener('beforeunload', () => savePlaybackSession(true));
+  window.addEventListener('pagehide', () => savePlaybackSession(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) savePlaybackSession(true); });
   $('playerQuality').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
   $('playQualitySelect').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
   document.addEventListener('keydown', (e) => {
@@ -3346,7 +3797,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     await listen('media-command', (ev) => {
       const p = ev.payload || {};
       const a = audioEl();
-      if (p.action === 'play') {
+      if (p.action === 'toggle') {
+        togglePlay();
+      } else if (p.action === 'play') {
         if (a.src) a.play().catch(() => {});
         else if (state.player.queue.length) playCurrent(false);
       } else if (p.action === 'pause') {
@@ -3379,7 +3832,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       }
     });
   } catch (_) {}
-  if (state.settings) fillPlayerQuality('ne');
+  if (state.settings) fillPlayerQuality(state.player.current ? songSource(state.player.current) : 'ne');
   await refreshSession();
   await qqRefresh();
   prefetchLibraries();

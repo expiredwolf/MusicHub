@@ -114,6 +114,22 @@ Section "MusicHub" SecMain
   SetShellVarContext current
   CreateShortCut "$SMPROGRAMS\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
   CreateShortCut "$DESKTOP\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
+
+  ; Create MusicHub's default download folders under the user's real system
+  ; Music folder (which may be redirected to another drive).
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "My Music"
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" "My Music"
+  ${EndIf}
+  ${If} $0 != ""
+    ExpandEnvStrings $0 "$0"
+  ${Else}
+    StrCpy $0 "$PROFILE\Music"
+  ${EndIf}
+  CreateDirectory "$0"
+  CreateDirectory "$0\Music_Hub"
+  CreateDirectory "$0\Music_Hub\Netease_Download"
+  CreateDirectory "$0\Music_Hub\QQ_Music_Download"
 SectionEnd
 
 Section "Uninstall"

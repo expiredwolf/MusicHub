@@ -110,22 +110,66 @@ pub fn write_metadata(
     cover: Option<&[u8]>,
     lyrics: Option<&str>,
 ) -> Result<(), String> {
-    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
+    write_tags(path, meta, cover, lyrics, true)
+}
+
+fn primary_tag_type_for_ext(ext: &str) -> TagType {
+    if is_vorbis(ext) {
+        TagType::VorbisComments
+    } else if matches!(ext, "m4a" | "mp4") {
+        TagType::Mp4Ilst
+    } else {
+        TagType::Id3v2
+    }
+}
+
+/// Remove every existing tag (including tags that came with the source file).
+pub fn strip_all_tags(path: &Path) -> Result<(), String> {
+    let tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
+    let types: Vec<TagType> = tagged.tags().iter().map(|t| t.tag_type()).collect();
+    drop(tagged);
+    for tt in types {
+        tt.remove_from_path(path, WriteOptions::default())
+            .map_err(|e| format!("移除标签失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Write tags to a downloaded audio file.  When `write_meta` is false (the
+/// user disabled "写入元数据与封面"), all existing tags and covers are stripped
+/// first so the result contains no metadata; only embedded lyrics (if
+/// requested) are written.
+pub fn write_tags(
+    path: &Path,
+    meta: &SongMeta,
+    cover: Option<&[u8]>,
+    lyrics: Option<&str>,
+    write_meta: bool,
+) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
+    if !write_meta {
+        strip_all_tags(path)?;
+        let text = lyrics.unwrap_or("").trim();
+        if text.is_empty() { return Ok(()); }
+        let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
+        tagged.insert_tag(Tag::new(primary_tag_type_for_ext(&ext)));
+        let tag = tagged
+            .primary_tag_mut()
+            .ok_or_else(|| "无法创建音频标签".to_string())?;
+        tag.insert_text(ItemKey::Lyrics, text.to_string());
+        tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
+        return tagged
+            .save_to_path(path, WriteOptions::default())
+            .map_err(|e| format!("写入标签失败: {e}"));
+    }
 
+    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
     if tagged.primary_tag().is_none() {
-        let tag_type = if is_vorbis(&ext) {
-            TagType::VorbisComments
-        } else if matches!(ext.as_str(), "m4a" | "mp4") {
-            TagType::Mp4Ilst
-        } else {
-            TagType::Id3v2
-        };
-        tagged.insert_tag(Tag::new(tag_type));
+        tagged.insert_tag(Tag::new(primary_tag_type_for_ext(&ext)));
     }
     let tag = tagged
         .primary_tag_mut()
@@ -145,13 +189,6 @@ pub fn write_metadata(
     }
     tag.insert_text(ItemKey::AlbumArtist, meta.artist.clone());
     tag.insert_text(ItemKey::Comment, "Downloaded with MusicHub".to_string());
-    if let Some(text) = lyrics {
-        if !text.trim().is_empty() {
-            tag.insert_text(ItemKey::Lyrics, text.to_string());
-            tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
-        }
-    }
-
     // Replace existing front cover with the new one.
     tag.remove_picture_type(PictureType::CoverFront);
     if let Some(bytes) = cover {
@@ -163,6 +200,12 @@ pub fn write_metadata(
                 .description("Cover")
                 .build();
             tag.push_picture(pic);
+        }
+    }
+    if let Some(text) = lyrics {
+        if !text.trim().is_empty() {
+            tag.insert_text(ItemKey::Lyrics, text.to_string());
+            tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
         }
     }
 

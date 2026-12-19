@@ -375,7 +375,10 @@ fn album_of<'a>(v: &'a Value) -> &'a Value {
 pub fn normalize_song(v: &Value) -> Value {
     let al = album_of(v);
     let dt = if v["dt"].as_i64().unwrap_or(0) > 0 { v["dt"].as_i64().unwrap_or(0) } else { v["duration"].as_i64().unwrap_or(0) };
-    json!({
+    // NetEase fee: 1 = VIP, 4 = paid album, 8 = standard free / VIP high quality.
+    let fee = v["fee"].as_i64().or_else(|| v["privilege"]["fee"].as_i64()).unwrap_or(0);
+    let vip = fee == 1 || fee == 4 || fee == 8;
+    let mut out = json!({
         "id": v["id"].as_i64().unwrap_or(0),
         "name": v["name"].as_str().unwrap_or("未知歌曲"),
         "artist": join_artists(v),
@@ -383,7 +386,14 @@ pub fn normalize_song(v: &Value) -> Value {
         "pic": al["picUrl"].as_str().unwrap_or(""),
         "duration": dt / 1000,
         "no": v["no"].as_i64().unwrap_or(0),
-    })
+        "vip": vip,
+    });
+    #[cfg(debug_assertions)]
+    {
+        out["_fee"] = v["fee"].clone();
+        out["_privilege"] = v["privilege"].clone();
+    }
+    out
 }
 
 fn placeholder_song(id: i64) -> Value {

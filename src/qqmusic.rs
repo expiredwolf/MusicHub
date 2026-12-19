@@ -116,7 +116,13 @@ pub fn normalize(song: &Value) -> Value {
     let album_mid = album["mid"].as_str().unwrap_or("");
     let media_mid = song["file"]["media_mid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&mid);
     let pic = cover_url(song, 300);
-    json!({
+    let pay = &song["pay"];
+    let pay_play = pay["pay_play"].as_i64().unwrap_or(0);
+    let pay_month = pay["pay_month"].as_i64().unwrap_or(0);
+    let price_track = pay["price_track"].as_i64().unwrap_or(0);
+    // QQ Music marks members-only tracks with a non-zero pay_play / pay_month flag.
+    let vip = pay_play == 1 || pay_play == 3 || pay_month == 1 || (pay_play == 0 && price_track > 0);
+    let mut out = json!({
         "id": song["id"].as_i64().unwrap_or(0),
         "mid": mid,
         "media_mid": media_mid,
@@ -126,8 +132,17 @@ pub fn normalize(song: &Value) -> Value {
         "album_mid": album_mid,
         "pic": pic,
         "duration": song["interval"].as_i64().unwrap_or(0),
-        "source": "qq"
-    })
+        "source": "qq",
+        "vip": vip
+    });
+    #[cfg(debug_assertions)]
+    {
+        out["_pay"] = song["pay"].clone();
+        out["_action"] = song["action"].clone();
+        out["_price"] = song["price"].clone();
+        out["_fee"] = song["fee"].clone();
+    }
+    out
 }
 
 pub async fn vip(client: &Client, cred: &QqCred) -> Result<Value, String> {
