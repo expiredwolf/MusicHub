@@ -2,14 +2,25 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+!include "WordFunc.nsh"
 
 !define APPNAME "MusicHub"
 !define VERSION "{{VERSION_DISPLAY}}"
+!define VERSION_PLAIN "{{VERSION_PLAIN}}"
 !define PUBLISHER "MusicHub"
 !define EXENAME "MusicHub.exe"
 !define STAGE "{{STAGE}}"
 !define OUTFILE "{{OUTFILE}}"
 !define ICON "{{ICON}}"
+
+Var CreateDesktopShortcut
+Var DesktopShortcutCheck
+
+; 1 = installer with bundled WebView2 Runtime, 0 = lite installer (app only)
+!ifndef INCLUDE_RUNTIME
+  !define INCLUDE_RUNTIME 1
+!endif
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -39,6 +50,7 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "{{VERSION_DISPLAY}}"
 !define MUI_FINISHPAGE_RUN_TEXT "运行 MusicHub"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom DesktopShortcutPageCreate DesktopShortcutPageLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -46,7 +58,45 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "{{VERSION_DISPLAY}}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+Function DesktopShortcutPageCreate
+  ${If} $LANGUAGE == "1033"
+    !insertmacro MUI_HEADER_TEXT "Additional Tasks" "Choose whether Setup should create a MusicHub shortcut on the desktop."
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+      Abort
+    ${EndIf}
+    ${NSD_CreateCheckbox} 0 0 100% 12u "Create a desktop shortcut"
+  ${Else}
+    !insertmacro MUI_HEADER_TEXT "选择附加任务" "选择安装程序是否在桌面创建 MusicHub 快捷方式。"
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+      Abort
+    ${EndIf}
+    ${NSD_CreateCheckbox} 0 0 100% 12u "创建桌面快捷方式"
+  ${EndIf}
+  Pop $DesktopShortcutCheck
+  ${If} $CreateDesktopShortcut == "1"
+    ${NSD_Check} $DesktopShortcutCheck
+  ${EndIf}
+  nsDialogs::Show
+FunctionEnd
+
+Function DesktopShortcutPageLeave
+  ${NSD_GetState} $DesktopShortcutCheck $0
+  StrCpy $CreateDesktopShortcut $0
+FunctionEnd
+
+!macro CheckWebView2Key ROOT KEY
+  ReadRegStr $0 ${ROOT} "${KEY}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 "1"
+  ${EndIf}
+!macroend
+
 Function .onInit
+  StrCpy $CreateDesktopShortcut "1"
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "MusicHub 需要 64 位 Windows 8.1 / 10 / 11。"
     Abort
@@ -64,22 +114,66 @@ os_block:
   MessageBox MB_ICONSTOP "MusicHub 需要 Windows 8.1 或更高版本（64 位）。$\r$\n$\r$\nWindows 8 原版已停止支持且没有可用的 Microsoft Edge WebView2 运行时，请先升级到 Windows 8.1 / 10 / 11。"
   Abort
 os_ok:
-FunctionEnd
-
-!macro CheckWebView2Key ROOT KEY
-  ReadRegStr $0 ${ROOT} "${KEY}" "pv"
-  ${If} $0 != ""
-    StrCpy $1 "1"
+!if ${INCLUDE_RUNTIME} == 0
+  ; Lite installer: do not bundle WebView2 Runtime, but warn when it is missing.
+  StrCpy $1 "0"
+  !insertmacro CheckWebView2Key HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  !insertmacro CheckWebView2Key HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  !insertmacro CheckWebView2Key HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  ${If} $1 != "1"
+    MessageBox MB_ICONEXCLAMATION|MB_OKCANCEL "未检测到 Microsoft Edge WebView2 Runtime。$\r$\n$\r$\n当前安装包仅包含 MusicHub 程序，不包含 WebView2 Runtime；缺少运行时将无法启动 MusicHub。$\r$\n$\r$\n请先安装 WebView2 Runtime，或改用包含 Runtime 的完整安装包。$\r$\n$\r$\n仍要继续安装吗？" /SD IDOK IDOK lite_continue
+    Abort
+  lite_continue:
   ${EndIf}
-!macroend
+!endif
+FunctionEnd
 
 Section "MusicHub" SecMain
   SectionIn RO
+
+  ; Upgrade path: automatically uninstall an older installed MusicHub before
+  ; installing this version. User settings, login sessions and downloads in
+  ; %APPDATA%\MusicHub and the Music folder are preserved by the uninstaller.
+  ReadRegStr $R3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayVersion"
+  ReadRegStr $R4 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "InstallLocation"
+  ReadRegStr $R5 HKCU "Software\MusicHub" "InstallDir"
+  ${If} $R4 == ""
+    StrCpy $R4 $R5
+  ${EndIf}
+  ${If} $R4 == ""
+    StrCpy $R4 "$LOCALAPPDATA\Programs\MusicHub"
+  ${EndIf}
+  ${If} $R3 != ""
+    StrCpy $R6 $R3 1
+    ${If} $R6 == "v"
+    ${OrIf} $R6 == "V"
+      StrCpy $R3 $R3 -1 1
+    ${EndIf}
+    ${VersionCompare} $R3 "${VERSION_PLAIN}" $R7
+    ${If} $R7 == "2"
+      DetailPrint "检测到已安装旧版本 MusicHub ($R3)，正在自动卸载旧版本..."
+      ; Ask the running old version to close, then force-close any remaining process.
+      nsExec::ExecToLog 'taskkill /IM MusicHub.exe'
+      Pop $R8
+      Sleep 700
+      nsExec::ExecToLog 'taskkill /F /IM MusicHub.exe'
+      Pop $R8
+      Sleep 300
+      ${If} ${FileExists} "$R4\Uninstall.exe"
+        ExecWait '"$R4\Uninstall.exe" /S _?=$R4' $R8
+        DetailPrint "旧版本卸载程序返回码: $R8"
+        Sleep 300
+      ${EndIf}
+      DetailPrint "旧版本卸载完成，开始安装新版本..."
+    ${EndIf}
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${STAGE}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+!if ${INCLUDE_RUNTIME} == 1
   ; Install Microsoft Edge WebView2 Runtime when missing.
   StrCpy $1 "0"
   !insertmacro CheckWebView2Key HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -99,6 +193,9 @@ Section "MusicHub" SecMain
   ${Else}
     DetailPrint "已检测到 Microsoft Edge WebView2 Runtime，跳过安装。"
   ${EndIf}
+!else
+  DetailPrint "轻量安装包：不包含 WebView2 Runtime。"
+!endif
   Delete "$INSTDIR\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 
   WriteRegStr HKCU "Software\MusicHub" "InstallDir" "$INSTDIR"
@@ -106,6 +203,9 @@ Section "MusicHub" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayIcon" "$INSTDIR\${EXENAME},0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "URLInfoAbout" "https://github.com/expiredwolf/MusicHub"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "EstimatedSize" 9500
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "NoModify" 1
@@ -113,7 +213,12 @@ Section "MusicHub" SecMain
 
   SetShellVarContext current
   CreateShortCut "$SMPROGRAMS\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
-  CreateShortCut "$DESKTOP\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
+  ${If} $CreateDesktopShortcut == "1"
+    CreateShortCut "$DESKTOP\MusicHub.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
+  ${Else}
+    ; Respect the user's choice and remove any stale desktop shortcut.
+    Delete "$DESKTOP\MusicHub.lnk"
+  ${EndIf}
 
   ; Create MusicHub's default download folders under the user's real system
   ; Music folder (which may be redirected to another drive).

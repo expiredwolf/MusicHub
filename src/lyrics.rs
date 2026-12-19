@@ -167,3 +167,135 @@ pub fn parse_rich(orig: &str, trans: &str) -> Value {
     });
     json!({"lines": lines, "word_timed": word_timed})
 }
+
+// ==================== Download LRC formatting (bilingual) ====================
+
+fn strip_leading_times<'a>(line: &'a str, tag_re: &Regex) -> (String, &'a str, Vec<i64>) {
+    let mut prefix = String::new();
+    let mut rest = line;
+    let mut times = Vec::new();
+    loop {
+        let Some(c) = tag_re.captures(rest) else { break };
+        let m = c.get(0).unwrap();
+        prefix.push_str(m.as_str());
+        rest = &rest[m.end()..];
+        let mm: i64 = c[1].parse().unwrap_or(0);
+        let ss: i64 = c[2].parse().unwrap_or(0);
+        let frac = c.get(3).map(|x| x.as_str()).unwrap_or("");
+        let frac_ms = match frac.len() {
+            0 => 0,
+            1 => frac.parse::<i64>().unwrap_or(0) * 100,
+            2 => frac.parse::<i64>().unwrap_or(0) * 10,
+            _ => frac[..3].parse::<i64>().unwrap_or(0),
+        };
+        times.push((mm * 60 + ss) * 1000 + frac_ms);
+    }
+    (prefix, rest, times)
+}
+
+/// Split an inline translation such as `Hello (翻译：你好)` into the original
+/// text and its translation. Supports ASCII/full-width brackets and colons.
+fn split_inline_translation(text: &str, inline_re: &Regex) -> (String, Option<String>) {
+    if let Some(c) = inline_re.captures(text) {
+        let orig = c[1].trim_end().to_string();
+        let trans = c[2].trim().to_string();
+        if !orig.is_empty() && !trans.is_empty() {
+            return (orig, Some(trans));
+        }
+    }
+    (text.to_string(), None)
+}
+
+/// Format downloaded lyrics so every translated line is emitted as a separate
+/// LRC line directly after the original line, using the exact same timestamp:
+///   `[00:01.91]Hello (翻译：你好)` -> `[00:01.91]Hello` + `[00:01.91]你好`
+/// Separate translation tracks (`tlyric` / QQ `trans`) are matched by parsed
+/// millisecond timestamps, so differing timestamp precision still pairs up,
+/// and the translation line always reuses the original line's timestamp tag.
+pub fn format_bilingual_lrc(orig: &str, trans: &str) -> String {
+    let tag_re = Regex::new(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]").unwrap();
+    let inline_re = Regex::new(
+        r"(?s)^(.*?)\s*[\(（\[【]\s*(?:翻译|翻譯|译文|譯文|translation)\s*[：:]\s*(.*)[\)）\]】]\s*$",
+    ).unwrap();
+
+    // Translation lookup keyed by timestamp in milliseconds.
+    let mut trans_map: HashMap<i64, String> = HashMap::new();
+    for line in trans.lines() {
+        let raw = line.trim_end_matches('\r');
+        let (_prefix, rest, times) = strip_leading_times(raw, &tag_re);
+        if times.is_empty() { continue; }
+        let text = rest.trim();
+        if text.is_empty() { continue; }
+        for ms in times {
+            trans_map.entry(ms).or_insert_with(|| text.to_string());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for line in orig.lines() {
+        let raw = line.trim_end_matches('\r');
+        let (prefix, rest, times) = strip_leading_times(raw, &tag_re);
+        if times.is_empty() {
+            out.push(raw.to_string());
+            continue;
+        }
+        let (clean_text, inline_trans) = split_inline_translation(rest, &inline_re);
+        let external_trans = times.iter().find_map(|ms| trans_map.get(ms)).cloned();
+        if inline_trans.is_some() {
+            out.push(format!("{prefix}{clean_text}"));
+        } else {
+            out.push(raw.to_string());
+        }
+        if let Some(t) = external_trans.or(inline_trans) {
+            let t = t.trim();
+            if !t.is_empty() && t != clean_text.trim() {
+                out.push(format!("{prefix}{t}"));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bilingual_lrc;
+
+    #[test]
+    fn splits_inline_netease_translation() {
+        let orig = "[00:01.91]Hello (翻译：你好)\n[00:04.20]World（翻译: 世界）";
+        assert_eq!(
+            format_bilingual_lrc(orig, ""),
+            "[00:01.91]Hello\n[00:01.91]你好\n[00:04.20]World\n[00:04.20]世界"
+        );
+    }
+
+    #[test]
+    fn pairs_separate_translation_with_same_original_timestamp() {
+        let orig = "[ti:Song]\n[00:01.9]Hello\n[00:04.00]Bye";
+        let trans = "[00:01.90]你好\n[00:04.0]再见";
+        assert_eq!(
+            format_bilingual_lrc(orig, trans),
+            "[ti:Song]\n[00:01.9]Hello\n[00:01.9]你好\n[00:04.00]Bye\n[00:04.00]再见"
+        );
+    }
+
+    #[test]
+    fn avoids_duplicate_translation_when_external_matches_inline() {
+        let orig = "[00:01.91]Hello (翻译：你好)\n[00:03.00]Music";
+        let trans = "[00:01.91]你好";
+        assert_eq!(
+            format_bilingual_lrc(orig, trans),
+            "[00:01.91]Hello\n[00:01.91]你好\n[00:03.00]Music"
+        );
+    }
+
+    #[test]
+    fn repeats_timestamp_tags_and_skips_identical_translation() {
+        let orig = "[00:01.00][00:10.00]Hello\n[00:05.00]Same";
+        let trans = "[00:01.00]你好\n[00:10.00]你好\n[00:05.00]Same";
+        assert_eq!(
+            format_bilingual_lrc(orig, trans),
+            "[00:01.00][00:10.00]Hello\n[00:01.00][00:10.00]你好\n[00:05.00]Same"
+        );
+    }
+}

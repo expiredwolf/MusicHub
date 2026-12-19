@@ -48,6 +48,7 @@ MusicHub 是一个基于 **Rust + Tauri 2 + WebView2** 的 Windows 桌面音乐�
   - 音质统一显示为 `名称 位深度 采样率 格式`，例如 `Lossless 16bit 44.1kHz Flac`。
   - 分平台设置：最高音质、写入元数据与封面、保存 `.lrc`、内嵌歌词、下载目录、命名模板（支持 `{title}` / `{artist}` 与 `%title%` / `%artist%`）。
   - 取消勾选「写入元数据与封面」时，会移除源文件自带的标签与封面，确保成品不含标题 / 艺术家 / 专辑 / 封面 / 注释等元数据；若仍勾选「内嵌歌词」，则仅写入歌词标签；勾选「保存歌词文件」时仍生成独立 `.lrc`。上述操作不改变音频流本身。
+  - 下载歌词双语格式（网易云音乐 / QQ 音乐）：下载的 `.lrc` 文件与内嵌歌词若包含翻译，统一输出为原文行后紧跟同时间戳的译文行（`[xx:xx.xx]text` 后接 `[xx:xx.xx]trans`）。网易云内联格式如 `[00:01.91]Hello (翻译：你好)` 会自动拆分为 `[00:01.91]Hello` 与 `[00:01.91]你好`；独立翻译轨按毫秒时间戳匹配（兼容不同小数位），译文行始终复用原文行的时间戳格式。
   - 下载任务页实时显示进度、速度、状态与保存路径。
   - 下载前校验音频链接，校验文件大小与音频容器完整性，并校验封面、歌词与元数据后写入；QQ 音乐下载优先获取高清封面，所有下载封面统一规范为 500×500 JPEG（非 JPEG、异形或尺寸不符时自动裁剪、缩放并转码）。
   - 单首或批量下载失败时弹出错误汇总弹窗，逐条列出失败歌曲及原因。
@@ -56,7 +57,7 @@ MusicHub 是一个基于 **Rust + Tauri 2 + WebView2** 的 Windows 桌面音乐�
   - 有下载任务时关闭软件会弹出应用内警告，确认后才会直接退出；取消则继续下载。
   - 下载目录无效时自动回退到上一个有效目录，再回退到默认目录并提示。
 - **性能与资源占用**
-  - Release 构建启用体积优化（`opt-level = "s"`、Fat LTO、单代码生成单元、`panic = "abort"`、strip），主程序 `MusicHub.exe` 由约 24.8 MB 精简至约 7.4 MB；安装包与独立运行版同步缩减（其中约 281.5 MB 为保留离线安装能力的 WebView2 Runtime 安装程序）。
+  - Release 构建启用体积优化（`opt-level = "s"`、Fat LTO、单代码生成单元、`panic = "abort"`、strip），主程序 `MusicHub.exe` 由约 24.8 MB 精简至约 7.55 MB；安装包与独立运行版同步缩减（其中约 281.5 MB 为保留离线安装能力的 WebView2 Runtime 安装程序）。
   - 实时频谱优先复用已开启的 Web Audio `AnalyserNode` 与播放页逐帧循环，暂停、离开播放页、打开 Cover Flow 或关闭频谱时自动停止绘制，不额外常驻动画循环。
   - WebView2 自动优先请求高性能独立显卡（`--force_high_performance_gpu`），并启用 GPU 光栅化（`--enable-gpu-rasterization`）；无独立显卡时自动回退到集成显卡。封面流与界面动画使用 `transform` / `opacity` 合成层，并以 `will-change` 提示浏览器提前提升到 GPU 图层。
   - 歌词逐字同步缓存行 / 词节点，仅在实际状态变化时写入样式；播放页逐帧刷新仅在歌曲正在播放、播放页可见且未打开 Cover Flow 时运行，暂停或打开 Cover Flow 后自动停止，关闭后立即恢复并同步。
@@ -70,7 +71,11 @@ MusicHub 是一个基于 **Rust + Tauri 2 + WebView2** 的 Windows 桌面音乐�
   - 设置页可切换 **简体中文 / English**，立即生效并自动保存。
 - **Windows 兼容性**
   - 支持 64 位 Windows 8.1 / 10 / 11（Windows 8.1 上 WebView2 Runtime 固定为最后受支持的 109 版本）。
-  - 提供独立运行版与 NSIS 安装包，安装包内置 WebView2 Runtime 离线安装程序。
+  - 提供独立运行版与两种 NSIS 安装包：
+    - **完整版** `MusicHub-Setup-vX.X.XX.exe`：内置 WebView2 Runtime 离线安装程序，目标设备缺少 WebView2 Runtime 时会在安装过程中自动静默安装；安装完成后自动清理临时运行时安装文件。
+    - **轻量版** `MusicHub-Setup-vX.X.XX-Lite.exe`：仅包含 MusicHub 独立程序，不捆绑 WebView2 Runtime，安装包体积小；若检测到目标设备缺少 WebView2 Runtime 会提示用户先安装运行时或改用完整版安装包，用户仍可选择继续安装。
+  - 两种安装包均在「选择附加任务」页面提供「创建桌面快捷方式」勾选项（默认勾选，可取消），开始菜单快捷方式始终创建。安装完成后都会在 Windows「设置 → 应用」中显示 MusicHub（含版本、发布者、安装位置、大小与卸载入口），可正常卸载；卸载时清理程序文件、开始菜单与桌面快捷方式及卸载注册信息，不删除用户下载的音频与个人设置。
+  - 自动升级：若电脑中已安装较低版本的 MusicHub，安装程序会在写入新文件前自动关闭正在运行的旧版本、静默执行旧版本卸载程序，再安装当前新版本；用户设置、登录会话与已下载的音频文件保持不变。
 
 ## 隐私与安全
 
@@ -111,8 +116,8 @@ cargo run
 
 打包脚本位于 `packaging/`：
 
-- `package.ps1`：生成桌面「独立运行版」文件夹与 NSIS 安装包。
-- `setup.nsi.in`：NSIS 安装脚本模板（包含系统版本检测、WebView2 离线安装、快捷方式与卸载信息）。
+- `package.ps1`：生成桌面「独立运行版」文件夹、完整版 NSIS 安装包与轻量版 NSIS 安装包（`-Lite`）。
+- `setup.nsi.in`：NSIS 安装脚本模板（通过 `INCLUDE_RUNTIME` 区分完整版与轻量版，包含系统版本检测、WebView2 离线安装 / 缺失提示、可选桌面快捷方式、开始菜单快捷方式、Windows「设置 → 应用」卸载信息）。
 - `patch_prng.py` + `prng_shim.c`：为 Windows 8.1 替换 `ProcessPrng` 导入，改用 `RtlGenRandom`。
 - `redist/ucrt/x64`、`cache/`、`nsis/` 为本地打包依赖与缓存，不提交到仓库：
   - `packaging/redist/ucrt/x64/`：Microsoft 可再分发 UCRT 文件（`ucrtbase.dll` 与 `api-ms-win-crt-*.dll`）。

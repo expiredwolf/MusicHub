@@ -15,6 +15,7 @@
 /packaging/redist/
 /packaging/musichub_prng.dll
 /packaging/setup.generated.nsi
+/packaging/setup-lite.generated.nsi
 
 # Local settings, credentials and private data (never commit)
 settings.json

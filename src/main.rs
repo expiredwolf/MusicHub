@@ -8,7 +8,6 @@ mod qrc;
 mod store;
 mod tagger;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -1557,26 +1556,7 @@ async fn resolve_song_id(client: &reqwest::Client, input: &str) -> Result<i64, S
 }
 
 fn merge_bilingual(orig: &str, trans: &str) -> String {
-    let re = Regex::new(r"^(\[[^\]]+\])(.*)$").unwrap();
-    let mut map: HashMap<String, String> = HashMap::new();
-    for line in trans.lines() {
-        if let Some(c) = re.captures(line) {
-            let text = c[2].trim().to_string();
-            if !text.is_empty() {
-                map.insert(c[1].to_string(), text);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for line in orig.lines() {
-        out.push(line.to_string());
-        if let Some(c) = re.captures(line) {
-            if let Some(t) = map.get(&c[1]) {
-                out.push(format!("{}{}", &c[1], t));
-            }
-        }
-    }
-    out.join("\n")
+    crate::lyrics::format_bilingual_lrc(orig, trans)
 }
 
 // ==================== Cookie bundle import / export ====================

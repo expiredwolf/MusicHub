@@ -3,6 +3,7 @@ $pkg = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $pkg
 $release = Join-Path $root "target\release"
 $stage = Join-Path $pkg "stage\app"
+$stageLite = Join-Path $pkg "stage\lite"
 $cache = Join-Path $pkg "cache"
 $nsis = Join-Path $pkg "nsis\nsis-3.10\Bin\makensis.exe"
 $desktop = [Environment]::GetFolderPath("Desktop")
@@ -13,8 +14,10 @@ $cargoToml = Get-Content -Raw -Encoding UTF8 (Join-Path $root "Cargo.toml")
 if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)') { throw "Cannot parse package version from Cargo.toml" }
 $verMajor = [int]$Matches[1]; $verMinor = [int]$Matches[2]; $verPatch = [int]$Matches[3]
 $versionDisplay = "v{0}.{1}.{2:D2}" -f $verMajor, $verMinor, $verPatch
+$versionPlain = "{0}.{1}.{2}" -f $verMajor, $verMinor, $verPatch
 $version4 = "{0}.{1}.{2}.0" -f $verMajor, $verMinor, $verPatch
 $installerOut = Join-Path $desktop ("MusicHub-Setup-{0}.exe" -f $versionDisplay)
+$installerLiteOut = Join-Path $desktop ("MusicHub-Setup-{0}-Lite.exe" -f $versionDisplay)
 $gccCmd = Get-Command gcc -ErrorAction SilentlyContinue
 $gcc = if ($gccCmd) { $gccCmd.Source } elseif (Test-Path "C:\MinGW64\bin\gcc.exe") { "C:\MinGW64\bin\gcc.exe" } else { throw "gcc not found in PATH" }
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
@@ -176,24 +179,36 @@ MusicHub Windows 8.1+ 兼容性说明
 '@
 Set-Content -LiteralPath (Join-Path $stage "兼容性说明.txt") -Value $compat -Encoding UTF8
 
+# 2b. Lite stage for the app-only installer (exclude the bundled WebView2 Runtime installer).
+if (Test-Path $stageLite) { Remove-Item -Recurse -Force $stageLite }
+New-Item -ItemType Directory -Force -Path $stageLite | Out-Null
+Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Name -ne "MicrosoftEdgeWebView2RuntimeInstallerX64.exe" } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageLite $_.Name) -Force
+}
+
 # 3. Portable folder on Desktop
 if (Test-Path $portableOut) { Remove-Item -Recurse -Force $portableOut }
 Copy-Item -Recurse -Force $stage $portableOut
 
-# 4. NSIS installer on Desktop
+# 4. NSIS installers on Desktop: full (bundled WebView2 Runtime) and Lite (app only)
 $tpl = Get-Content -Raw -Encoding UTF8 (Join-Path $pkg "setup.nsi.in")
-$nsi = $tpl.Replace("{{STAGE}}", $stage).Replace("{{OUTFILE}}", $installerOut).Replace("{{VERSION_DISPLAY}}", $versionDisplay).Replace("{{VERSION4}}", $version4).Replace("{{ICON}}", $icon)
-$nsiPath = Join-Path $pkg "setup.generated.nsi"
-[IO.File]::WriteAllText($nsiPath, $nsi, (New-Object System.Text.UTF8Encoding($true)))
-if (Test-Path $installerOut) { Remove-Item -Force $installerOut }
-Push-Location $pkg
-try {
-    & $nsis /V2 $nsiPath
-    if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
-} finally { Pop-Location }
+function Build-Installer($nsiPath, $stagePath, $outFile, $includeRuntime) {
+    $nsi = $tpl.Replace("{{STAGE}}", $stagePath).Replace("{{OUTFILE}}", $outFile).Replace("{{VERSION_DISPLAY}}", $versionDisplay).Replace("{{VERSION_PLAIN}}", $versionPlain).Replace("{{VERSION4}}", $version4).Replace("{{ICON}}", $icon)
+    [IO.File]::WriteAllText($nsiPath, $nsi, (New-Object System.Text.UTF8Encoding($true)))
+    if (Test-Path $outFile) { Remove-Item -Force $outFile }
+    Push-Location $pkg
+    try {
+        & $nsis /V2 "/DINCLUDE_RUNTIME=$includeRuntime" $nsiPath
+        if ($LASTEXITCODE -ne 0) { throw "makensis failed ($nsiPath): $LASTEXITCODE" }
+    } finally { Pop-Location }
+}
+$fullNsiPath = Join-Path $pkg "setup.generated.nsi"
+$liteNsiPath = Join-Path $pkg "setup-lite.generated.nsi"
+Build-Installer $fullNsiPath $stage $installerOut 1
+Build-Installer $liteNsiPath $stageLite $installerLiteOut 0
 
 # Remove stale installers from earlier iterations so only the current version remains.
-Get-ChildItem -LiteralPath $desktop -Filter "MusicHub-Setup-*.exe" -File | Where-Object { $_.FullName -ne $installerOut } | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $desktop -Filter "MusicHub-Setup-*.exe" -File | Where-Object { $_.FullName -ne $installerOut -and $_.FullName -ne $installerLiteOut } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 function Get-DirSize($dir) {
     (Get-ChildItem -LiteralPath $dir -Recurse -File | Measure-Object -Property Length -Sum).Sum
@@ -203,8 +218,11 @@ function Get-Sha256($path) {
 }
 $portableSize = Get-DirSize $portableOut
 $installerSize = (Get-Item $installerOut).Length
+$installerLiteSize = (Get-Item $installerLiteOut).Length
 Write-Host ("Version:   {0}  (Cargo {1}, file version {2})" -f $versionDisplay, ($versionDisplay -replace '^v',''), $version4)
 Write-Host ("Portable:  {0}  ({1:N2} MB, {2} bytes)" -f $portableOut, ($portableSize / 1MB), $portableSize)
-Write-Host ("Installer: {0}  ({1:N2} MB, {2} bytes)" -f $installerOut, ($installerSize / 1MB), $installerSize)
+Write-Host ("Installer (with Runtime): {0}  ({1:N2} MB, {2} bytes)" -f $installerOut, ($installerSize / 1MB), $installerSize)
+Write-Host ("Installer (Lite):         {0}  ({1:N2} MB, {2} bytes)" -f $installerLiteOut, ($installerLiteSize / 1MB), $installerLiteSize)
 Write-Host ("SHA256 portable exe: {0}" -f (Get-Sha256 (Join-Path $portableOut 'MusicHub.exe')))
-Write-Host ("SHA256 installer:    {0}" -f (Get-Sha256 $installerOut))
+Write-Host ("SHA256 installer (with Runtime): {0}" -f (Get-Sha256 $installerOut))
+Write-Host ("SHA256 installer (Lite):         {0}" -f (Get-Sha256 $installerLiteOut))
