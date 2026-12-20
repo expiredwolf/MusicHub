@@ -157,7 +157,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.38');
+  const display = formatAppVersion(v || '1.0.39');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -709,7 +709,10 @@ function songRow(s, idx, listId) {
 function renderSkeleton(el, kind = 'song', count = 6) {
   if (!el) return;
   const n = Math.max(1, count);
-  el.dataset.scroll = '1';
+  // Only lists that are scrollable by design should keep their own scroll container;
+  // the home/search results must let the whole main view scroll instead.
+  const keepScroll = el.dataset.scroll === '1' || el.classList.contains('scroll-list') || el.classList.contains('playlist-grid');
+  if (keepScroll) el.dataset.scroll = '1';
   if (kind === 'cards') {
     el.className = 'playlist-grid skeleton-grid';
     el.innerHTML = Array.from({ length: n }, () => `<div class="playlist-card skeleton-card"><div class="skeleton skeleton-cover"></div><div style="flex:1;min-width:0"><div class="skeleton skeleton-line w70"></div><div class="skeleton skeleton-line w45 sm"></div></div></div>`).join('');
