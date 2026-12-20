@@ -4,6 +4,18 @@ use std::collections::HashMap;
 use regex::Regex;
 use serde_json::{json, Value};
 
+/// Placeholder lines that should never be shown as lyrics (e.g. `//`, `...`,
+/// `——`, standalone punctuation/symbols or empty text).
+fn is_placeholder_lyric(text: &str) -> bool {
+    let t = text.trim().trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}'));
+    if t.is_empty() {
+        return true;
+    }
+    // Any letter/number (including CJK ideographs) means this is real content.
+    let has_content = t.chars().any(|c| c.is_alphanumeric() || (c as u32) >= 0x2E80);
+    !has_content
+}
+
 fn parse_lrc_entries(text: &str) -> Vec<(i64, String)> {
     let tag_re = Regex::new(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]").unwrap();
     let mut out: Vec<(i64, String)> = Vec::new();
@@ -27,7 +39,7 @@ fn parse_lrc_entries(text: &str) -> Vec<(i64, String)> {
         }
         if tags.is_empty() { continue; }
         let txt = line.trim().to_string();
-        if txt.is_empty() { continue; }
+        if is_placeholder_lyric(&txt) { continue; }
         for t in tags {
             out.push((t, txt.clone()));
         }
@@ -121,7 +133,7 @@ pub fn parse_rich(orig: &str, trans: &str) -> Value {
         } else {
             raw_words.iter().map(|w| w.2.as_str()).collect::<String>().trim().to_string()
         };
-        if text.is_empty() { continue; }
+        if is_placeholder_lyric(&text) { continue; }
         lines.push(json!({
             "time": start as f64 / 1000.0,
             "duration": dur as f64 / 1000.0,
