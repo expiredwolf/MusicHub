@@ -157,7 +157,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.37');
+  const display = formatAppVersion(v || '1.0.38');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -819,6 +819,7 @@ function renderAccountView() {
       <button class="btn btn-primary btn-sm btn-with-icon" onclick="qqQrLogin('qq')"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('QQ 扫码登录')}</span></button>
       <button class="btn btn-primary btn-sm btn-with-icon" onclick="qqQrLogin('wx')"><morph-icon data-icon="message-circle" data-size="14" data-stroke="1.9"></morph-icon><span>${tr('微信扫码登录')}</span></button>
     </div>
+    <div class="field-hint" style="margin:0 0 12px">${esc(tr('QQ 与微信账号不互通，请使用对应账号扫码登录。'))}</div>
     <div id="qqQrPanel" class="hidden" style="text-align:center">
       <div class="qr-wrap"><img id="qqQrImg" alt="${esc(tr('QQ 登录二维码'))}"><div class="qr-loading hidden" id="qqQrLoading">${tr('加载中…')}</div></div>
       <div class="login-status" id="qqQrStatus"></div>

@@ -183,6 +183,7 @@
     '等待扫码…': 'Waiting for scan…',
     '登录成功，会话已加密保存': 'Signed in. Session saved securely.',
     '请使用手机 QQ 扫码登录': 'Scan with mobile QQ',
+    'QQ 与微信账号不互通，请使用对应账号扫码登录。': 'QQ and WeChat accounts are separate. Scan with the matching account.',
     '已扫码，请确认': 'Scanned. Please confirm.',
     '请粘贴 credential.json 内容': 'Paste the contents of credential.json',
     '正在验证并加密保存凭证…': 'Validating and saving credentials securely…',
