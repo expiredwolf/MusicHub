@@ -199,6 +199,7 @@ pub async fn wx_start() -> Result<WxStart, String> {
     let client = Client::builder()
         .cookie_provider(jar.clone())
         .timeout(std::time::Duration::from_secs(30))
+        .http1_only()
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -256,7 +257,7 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
     {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return Ok(WxPoll { code: 408, message: "等待使用微信扫码".into(), cookie: None })
+            return Ok(WxPoll { code: 801, message: "等待使用微信扫码".into(), cookie: None })
         }
         Err(e) => return Err(format!("微信扫码状态请求失败: {e}")),
     };

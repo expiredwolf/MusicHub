@@ -1933,20 +1933,35 @@ async fn poll_login(state: State<'_, AppState>, kind: String, id: String) -> Res
                 None => return Err("微信登录会话已失效，请重新获取二维码".into()),
             };
             let result = netease::wx_poll(&session).await;
+            // Only put the polled session back if no newer QR session replaced it
+            // while this request was in flight (e.g. user refreshed the QR code).
+            let restore_if_current = |state: &AppState, session: netease::WxSession| {
+                let mut guard = state.wx.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(session);
+                }
+            };
             match result {
                 Ok(r) => {
                     if r.code == 803 {
+                        let stale = state.wx.lock().unwrap().as_ref().map(|s| s.uuid != session.uuid).unwrap_or(false);
+                        if stale {
+                            return Ok(json!({"code": 800, "message": "二维码已失效，请刷新", "logged_in": false}));
+                        }
                         if let Some(cookie) = r.cookie.clone() {
                             set_session(&state, cookie)?;
                         }
                     } else if r.code == 800 || r.code == 403 {
                         // session finished; UI will regenerate QR
                     } else {
-                        *state.wx.lock().unwrap() = Some(session);
+                        restore_if_current(&state, session);
                     }
                     Ok(json!({"code": r.code, "message": r.message, "logged_in": r.code == 803}))
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    restore_if_current(&state, session);
+                    Err(e)
+                }
             }
         }
         _ => Err("不支持的登录方式".into()),

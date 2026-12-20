@@ -156,7 +156,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.34');
+  const display = formatAppVersion(v || '1.0.35');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -1282,8 +1282,15 @@ function renderTasks() {
 }
 
 // ==================== Login ====================
+let loginQrId = null;
+let loginStartSeq = 0;
 function stopLoginPolling() {
   if (state.loginTimer) { clearTimeout(state.loginTimer); state.loginTimer = null; }
+  loginQrId = null;
+  loginStartSeq++;
+}
+function loginPollActive(kind, id) {
+  return state.loginTab === kind && loginQrId === id;
 }
 
 function openLogin(tab = 'netease') {
@@ -1311,27 +1318,30 @@ function setLoginStatus(kind, msg, cls = '') {
 
 async function startQrLogin(kind) {
   stopLoginPolling();
+  const seq = ++loginStartSeq;
   const img = $('qr-' + kind), loading = $('qr-loading-' + kind);
   img.classList.remove('show'); img.removeAttribute('src');
   loading.classList.remove('hidden'); loading.textContent = tr('加载中…');
   setLoginStatus(kind, tr('正在获取二维码…'));
   try {
     const d = await invoke('start_login', { kind });
-    if (state.loginTab !== kind) return;
+    if (seq !== loginStartSeq || state.loginTab !== kind) return;
+    loginQrId = d.id;
     img.src = d.image; img.classList.add('show'); loading.classList.add('hidden');
     setLoginStatus(kind, kind === 'wechat' ? tr('请使用微信扫描二维码，并在微信中点击允许登录') : tr('请使用网易云音乐 App 扫码登录'));
     pollLogin(kind, d.id);
   } catch (e) {
+    if (seq !== loginStartSeq || state.loginTab !== kind) return;
     loading.textContent = tr('获取失败');
     setLoginStatus(kind, String(e), 'err');
   }
 }
 
 async function pollLogin(kind, id) {
-  if (state.loginTab !== kind) return;
+  if (!loginPollActive(kind, id)) return;
   try {
     const r = await invoke('poll_login', { kind, id });
-    if (state.loginTab !== kind) return;
+    if (!loginPollActive(kind, id)) return;
     if (r.logged_in) {
       setLoginStatus(kind, tr('登录成功！'), 'ok');
       await afterLogin();
@@ -1340,10 +1350,11 @@ async function pollLogin(kind, id) {
     const rawMsg = state.language === 'en' ? '' : (r.message || '');
     if (r.code === 800 || r.code === 403) { setLoginStatus(kind, rawMsg || tr('二维码已失效，请刷新'), 'err'); return; }
     if (r.code === 802) setLoginStatus(kind, rawMsg || tr('已扫码，请在手机上确认'));
-    else if (r.code === 801) setLoginStatus(kind, rawMsg || (kind === 'wechat' ? tr('等待使用微信扫码…') : tr('等待扫码…')));
+    else if (r.code === 801 || r.code === 408) setLoginStatus(kind, rawMsg || (kind === 'wechat' ? tr('等待使用微信扫码…') : tr('等待扫码…')));
     else if (r.message) setLoginStatus(kind, tr(r.message));
-    state.loginTimer = setTimeout(() => pollLogin(kind, id), kind === 'wechat' ? 300 : 2000);
+    if (loginPollActive(kind, id)) state.loginTimer = setTimeout(() => pollLogin(kind, id), kind === 'wechat' ? 300 : 2000);
   } catch (e) {
+    if (!loginPollActive(kind, id)) return;
     setLoginStatus(kind, String(e), 'err');
     state.loginTimer = setTimeout(() => pollLogin(kind, id), 3000);
   }
