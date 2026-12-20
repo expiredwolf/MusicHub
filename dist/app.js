@@ -63,9 +63,10 @@ function toast(msg, type = '') {
 }
 
 let confirmResolver = null;
-function askConfirm(message) {
+function askConfirm(message, title = '') {
   return new Promise((resolve) => {
     confirmResolver = resolve;
+    $('confirmTitle').textContent = title || tr('请确认');
     $('confirmMessage').textContent = message;
     $('confirmModal').classList.remove('hidden');
   });
@@ -156,7 +157,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.35');
+  const display = formatAppVersion(v || '1.0.36');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -705,6 +706,18 @@ function songRow(s, idx, listId) {
   </div>`;
 }
 
+function renderSkeleton(el, kind = 'song', count = 6) {
+  if (!el) return;
+  const n = Math.max(1, count);
+  el.dataset.scroll = '1';
+  if (kind === 'cards') {
+    el.className = 'playlist-grid skeleton-grid';
+    el.innerHTML = Array.from({ length: n }, () => `<div class="playlist-card skeleton-card"><div class="skeleton skeleton-cover"></div><div style="flex:1;min-width:0"><div class="skeleton skeleton-line w70"></div><div class="skeleton skeleton-line w45 sm"></div></div></div>`).join('');
+  } else {
+    el.className = 'song-list skeleton-list';
+    el.innerHTML = Array.from({ length: n }, () => `<div class="song-row skeleton-row"><div class="skeleton skeleton-cover"></div><div class="song-main"><div class="skeleton skeleton-line w55"></div><div class="skeleton skeleton-line w35 sm"></div></div><div class="skeleton skeleton-pill"></div></div>`).join('');
+  }
+}
 function renderSongs(el, songs, emptyText) {
   state.lists[el.id] = songs || [];
   const keepScroll = el.dataset.scroll === '1' || el.classList.contains('scroll-list');
@@ -793,7 +806,7 @@ function renderAccountView() {
       <p class="account-sign">${esc(a.signature || tr('这个人很懒，什么都没有写'))}</p>
       <div class="song-meta">${tr('网易云音乐 · UID {uid} · 会员到期 {date}', { uid: a.uid, date: fmtDate(a.vip_expire) })}</div>
     </div>
-    <button class="btn btn-ghost btn-with-icon" onclick="doLogout()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出网易云')}</span></button>
+    <button class="btn btn-ghost btn-with-icon" onclick="confirmLogoutNe()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出网易云')}</span></button>
   </div>
   <div class="stats">
     <div class="stat"><b>${a.level ?? '-'}</b><span>${tr('网易云等级')}</span></div>
@@ -828,7 +841,7 @@ function renderAccountView() {
       <p class="account-sign">${tr('QQ 音乐账号 · UID {uid}', { uid: q.musicid })}</p>
       <div class="song-meta">${tr('会员到期 {date}', { date: q.vip ? q.vip.overdate : tr('未知') })}</div>
     </div>
-    <button class="btn btn-ghost btn-with-icon" onclick="qqLogout()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出 QQ 音乐')}</span></button>
+    <button class="btn btn-ghost btn-with-icon" onclick="confirmLogoutQq()"><morph-icon data-icon="log-out" data-size="15" data-stroke="1.9"></morph-icon><span>${tr('退出 QQ 音乐')}</span></button>
   </div>
   <div class="stats">
     <div class="stat"><b>${q.vip && Number(q.vip.svip) ? 'SVIP' : 'VIP'}</b><span>${tr('会员类型')}</span></div>
@@ -924,6 +937,12 @@ async function importCookieBundle() {
   if (state.view === 'account') renderAccountView();
 }
 
+async function confirmLogoutNe() {
+  if (await askConfirm(tr('确定要退出当前网易云音乐账号吗？'), tr('退出账号'))) await doLogout();
+}
+async function confirmLogoutQq() {
+  if (await askConfirm(tr('确定要退出当前 QQ 音乐账号吗？'), tr('退出账号'))) await qqLogout();
+}
 async function doLogout() {
   await invoke('logout');
   state.account = null;
@@ -972,6 +991,7 @@ async function loadHomeContent(force = false) {
     if (!state.account) { renderSongs(el, [], tr('登录后查看每日推荐歌曲')); $('dailySub').textContent = tr('登录后为你生成'); return; }
     $('dailyTitle').textContent = tr('每日推荐');
     $('dailySub').textContent = tr('正在加载…');
+    renderSkeleton(el, 'song', 8);
     try {
       const songs = await invoke('get_daily');
       state.cache.ne.home = songs; state.daily = songs;
@@ -982,6 +1002,7 @@ async function loadHomeContent(force = false) {
     if (!state.qq) { renderSongs(el, [], tr('请先在「账号」页面登录 QQ 音乐')); $('dailySub').textContent = tr('QQ 音乐未登录'); return; }
     $('dailyTitle').textContent = tr('每日推荐');
     $('dailySub').textContent = tr('正在加载…');
+    renderSkeleton(el, 'song', 8);
     try {
       const data = await invoke('qq_daily');
       const songs = (data && data.songs) || [];
@@ -1087,6 +1108,9 @@ async function loadLibrary(force = false) {
     if (!state.qq) { renderSongs($('likedList'), [], tr('请先在「账号」页面登录 QQ 音乐')); $('likedSub').textContent = tr('QQ 音乐未登录'); $('playlistCards').className = 'playlist-grid empty-state'; $('playlistCards').innerHTML = tr('请先登录 QQ 音乐'); return; }
   }
   $('likedSub').textContent = tr('加载中…');
+  $('playlistSub').textContent = tr('加载中…');
+  renderSkeleton($('likedList'), 'song', 6);
+  renderSkeleton($('playlistCards'), 'cards', 6);
   try {
     const data = await ensureLibrary(platform, force);
     if (state.view === 'library' && state.libraryPlatform === platform) {
@@ -1119,8 +1143,8 @@ async function loadPlaylist(id) {
   }
   $('playlistTracksTitle').textContent = p ? p.name : tr('歌单');
   $('playlistTracksSub').textContent = tr('加载中…');
-  $('playlistTracks').className = 'song-list scroll-list empty-state';
-  $('playlistTracks').textContent = tr('正在加载歌单歌曲…');
+  renderSkeleton($('playlistTracks'), 'song', 6);
+  $('playlistTracks').classList.add('scroll-list');
   try {
     const songs = platform === 'qq' ? await invoke('qq_playlist_tracks', { id }) : await invoke('get_playlist_tracks', { id });
     state.currentPlaylistSongs = songs;
@@ -1139,7 +1163,7 @@ function closePlaylist() {
 
 async function batchDownloadSongs(songs, label) {
   if (!songs || !songs.length) { toast(tr('没有可下载的歌曲'), 'err'); return; }
-  const ok = await askConfirm(tr('确定批量下载？共{total}首，下载耗时可能较久', { total: songs.length }));
+  const ok = await askConfirm(tr('确定批量下载？共{total}首，下载耗时可能较久', { total: songs.length }), tr('批量下载'));
   if (!ok) return;
   toast(tr('开始批量下载{label}：共 {n} 首', { label, n: songs.length }));
   try { await invoke('begin_download_hold'); } catch (_) {}
@@ -1181,7 +1205,7 @@ async function doSearch() {
   const status = $('searchStatus');
   const out = $('searchResults');
   status.textContent = tr('正在搜索…');
-  out.className = 'song-list empty-state'; out.textContent = tr('搜索中…');
+  renderSkeleton(out, 'song', 6);
   try {
     const songs = state.searchPlatform === 'qq'
       ? await invoke('qq_search', { keyword: kw, limit: 30 })
@@ -1196,7 +1220,7 @@ async function parseLink() {
   if (!input) { toast(tr('请粘贴歌曲链接或 ID'), 'err'); return; }
   const out = $('searchResults');
   $('searchStatus').textContent = tr('正在解析…');
-  out.className = 'song-list empty-state'; out.textContent = tr('解析中…');
+  renderSkeleton(out, 'song', 1);
   try {
     const song = state.searchPlatform === 'qq'
       ? await invoke('qq_resolve', { input })

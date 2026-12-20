@@ -240,6 +240,10 @@
     '我已了解风险，继续导出': 'I understand the risk — continue export',
 
     // Modals
+    '请确认': 'Confirm',
+    '退出账号': 'Sign out',
+    '确定要退出当前网易云音乐账号吗？': 'Sign out of your NetEase Cloud Music account?',
+    '确定要退出当前 QQ 音乐账号吗？': 'Sign out of your QQ Music account?',
     '关闭': 'Close',
     '批量下载': 'Batch Download',
     '取消': 'Cancel',

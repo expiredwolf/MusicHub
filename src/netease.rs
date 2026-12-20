@@ -187,6 +187,7 @@ pub struct WxSession {
     pub jar: Arc<Jar>,
     pub uuid: String,
     pub state: String,
+    pub last_errcode: std::sync::atomic::AtomicI64,
 }
 
 pub struct WxStart {
@@ -234,7 +235,10 @@ pub async fn wx_start() -> Result<WxStart, String> {
         .map_err(|e| e.to_string())?
         .to_vec();
     Ok(WxStart {
-        session: WxSession { client, jar, uuid, state },
+        session: WxSession {
+            client, jar, uuid, state,
+            last_errcode: std::sync::atomic::AtomicI64::new(0),
+        },
         image: img,
     })
 }
@@ -246,10 +250,26 @@ pub struct WxPoll {
 }
 
 pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
+    use std::sync::atomic::Ordering;
+    // WeChat's QR long-poll state machine expects the previous errcode in the
+    // `last` parameter (404 -> next poll returns 405 with wx_code). Without it
+    // a scanned/confirmed QR can keep returning the scanned state and never log in.
+    let last = session.last_errcode.load(Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_default();
+    let mut query: Vec<(&str, String)> = vec![
+        ("uuid", session.uuid.clone()),
+        ("_", ts),
+    ];
+    if last != 0 {
+        query.push(("last", last.to_string()));
+    }
     let resp = match session
         .client
         .get(WX_LP_URL)
-        .query(&[("uuid", session.uuid.as_str())])
+        .query(&query)
         .header(REFERER, "https://open.weixin.qq.com/connect/qrconnect")
         .timeout(std::time::Duration::from_secs(40))
         .send()
@@ -257,6 +277,7 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
     {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
+            session.last_errcode.store(0, Ordering::Relaxed);
             return Ok(WxPoll { code: 801, message: "等待使用微信扫码".into(), cookie: None })
         }
         Err(e) => return Err(format!("微信扫码状态请求失败: {e}")),
@@ -268,6 +289,7 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
         .captures(&text)
         .and_then(|c| c[1].parse().ok())
         .unwrap_or(-1);
+    session.last_errcode.store(if errcode == 408 || errcode < 0 { 0 } else { errcode }, Ordering::Relaxed);
     let wx_code = re_code.captures(&text).map(|c| c[1].to_string()).unwrap_or_default();
     let (code, message) = match errcode {
         408 => (801, "等待使用微信扫码"),
