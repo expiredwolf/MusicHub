@@ -24,7 +24,7 @@
       <button class="nav-item active" data-view="home" title="发现" data-i18n-title="发现"><morph-icon class="ico" data-icon="compass" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="发现">发现</span></button>
       <button class="nav-item" data-view="search" title="搜索下载" data-i18n-title="搜索下载"><morph-icon class="ico" data-icon="search" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="搜索下载">搜索下载</span></button>
       <button class="nav-item" data-view="library" title="我的音乐" data-i18n-title="我的音乐"><morph-icon class="ico" data-icon="heart" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="我的音乐">我的音乐</span></button>
-      <button class="nav-item" data-view="downloads" title="下载任务" data-i18n-title="下载任务"><morph-icon class="ico" data-icon="download" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="下载任务">下载任务</span></button>
+      <button class="nav-item" data-view="downloads" id="navDownloads" title="下载" data-i18n-title="下载"><morph-icon class="ico" id="navDownloadsIcon" data-icon="download" data-size="18" data-stroke="1.8"></morph-icon><span id="navDownloadsText" data-i18n="下载">下载</span></button>
       <button class="nav-item" data-view="account" title="账号" data-i18n-title="账号"><morph-icon class="ico" data-icon="user-round" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="账号">账号</span></button>
       <button class="nav-item" data-view="settings" title="设置" data-i18n-title="设置"><morph-icon class="ico" data-icon="settings" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="设置">设置</span></button>
     </nav>
@@ -35,7 +35,7 @@
         <div class="mini-name" id="sidebarName">未登录</div>
         <button class="btn btn-primary btn-sm btn-with-icon" id="sidebarLoginBtn"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>扫码登录</span></button>
       </div>
-      <div class="version" id="appVersion">v1.0.40 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.41 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -87,13 +87,33 @@
         <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
         <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
       </div>
+      <div class="tabs sub-tabs" id="searchTypeTabs">
+        <button class="tab active" data-type="song" data-i18n="单曲">单曲</button>
+        <button class="tab" data-type="album" data-i18n="专辑">专辑</button>
+        <button class="tab" data-type="artist" data-i18n="艺术家">艺术家</button>
+      </div>
       <div class="panel search-panel">
         <div class="search-row">
-          <input id="searchInput" class="input input-lg" placeholder="搜索歌曲、歌手、专辑…  也可以粘贴歌曲链接 / ID" data-i18n-placeholder="搜索歌曲、歌手、专辑…  也可以粘贴歌曲链接 / ID">
+          <input id="searchInput" class="input input-lg" placeholder="搜索歌曲、专辑、艺术家…  也可以粘贴歌曲链接 / ID" data-i18n-placeholder="搜索歌曲、专辑、艺术家…  也可以粘贴歌曲链接 / ID">
           <button class="btn btn-primary" onclick="doSearch()" data-i18n="搜索">搜索</button>
           <button class="btn btn-ghost" onclick="parseLink()" data-i18n="解析链接">解析链接</button>
         </div>
         <div class="muted small" id="searchStatus" data-i18n="下载音质、元数据、歌词及保存目录请在「设置」中配置">下载音质、元数据、歌词及保存目录请在「设置」中配置</div>
+      </div>
+      <div id="searchDetail" class="panel search-detail hidden">
+        <div class="search-detail-head">
+          <button class="btn btn-ghost btn-sm btn-with-icon" onclick="closeSearchDetail()"><morph-icon data-icon="chevron-left" data-size="14" data-stroke="2"></morph-icon><span data-i18n="返回">返回</span></button>
+          <div class="search-detail-main">
+            <img id="searchDetailCover" class="search-detail-cover" alt="" decoding="async">
+            <div class="search-detail-copy">
+              <h2 id="searchDetailTitle"></h2>
+              <p class="muted" id="searchDetailMeta"></p>
+              <p class="muted small" id="searchDetailDesc"></p>
+            </div>
+          </div>
+          <button class="btn btn-primary btn-sm btn-with-icon" id="searchDetailBatchBtn" onclick="batchDownloadSearchDetail()"><morph-icon data-icon="download" data-size="14" data-stroke="2"></morph-icon><span data-i18n="批量下载">批量下载</span></button>
+        </div>
+        <div id="searchDetailList" class="song-list"></div>
       </div>
       <div id="searchResults" class="song-list empty-state" data-i18n="输入关键词或粘贴歌曲链接开始搜索">输入关键词或粘贴歌曲链接开始搜索</div>
     </section>
@@ -166,7 +186,18 @@
             <option value="off">关闭</option>
           </select>
         </div>
+        <div class="settings-general-row">
+          <div class="settings-general-copy">
+            <div class="field-label" data-i18n="自动编号">自动编号</div>
+            <div class="field-hint" data-i18n="开启后，批量下载会按列表顺序将文件命名为 000 歌曲标题、001 歌曲标题…（默认关闭）">开启后，批量下载会按列表顺序将文件命名为 000 歌曲标题、001 歌曲标题…（默认关闭）</div>
+          </div>
+          <select id="setAutoNumber" class="select settings-general-select">
+            <option value="off">关闭</option>
+            <option value="on">开启</option>
+          </select>
+        </div>
       </div>
+      <div class="settings-autosave-row"><span class="muted small" data-i18n="所有更改都会自动保存">所有更改都会自动保存</span><span class="login-status ok settings-autosave-status" id="settingsStatus"></span></div>
       <div class="two-col">
         <div class="panel">
           <div class="section-head compact"><div><h2 data-i18n="网易云音乐">网易云音乐</h2><p class="muted" data-i18n="下载最高音质、元数据、歌词与目录">下载最高音质、元数据、歌词与目录</p></div></div>
@@ -191,10 +222,11 @@
             </div>
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
-                <input class="input" id="setNeDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <input class="input dir-picker" id="setNeDir" readonly placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹" title="点击选择下载目录" data-i18n-title="点击选择下载目录" onclick="pickDownloadDir('ne')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();pickDownloadDir('ne');}">
                 <button type="button" class="btn btn-ghost btn-sm" onclick="openDownloadDir('ne')" data-i18n="打开">打开</button>
                 <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('ne')" data-i18n="默认">默认</button>
               </div>
+              <span class="field-hint" data-i18n="点击文本框可直接选择文件夹">点击文本框可直接选择文件夹</span>
             </label>
             <div class="field">
               <div class="field-label" data-i18n="歌曲命名模板">歌曲命名模板</div>
@@ -234,10 +266,11 @@
             </div>
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
-                <input class="input" id="setQqDir" placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹">
+                <input class="input dir-picker" id="setQqDir" readonly placeholder="默认：系统 Music 文件夹" data-i18n-placeholder="默认：系统 Music 文件夹" title="点击选择下载目录" data-i18n-title="点击选择下载目录" onclick="pickDownloadDir('qq')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();pickDownloadDir('qq');}">
                 <button type="button" class="btn btn-ghost btn-sm" onclick="openDownloadDir('qq')" data-i18n="打开">打开</button>
                 <button type="button" class="btn btn-ghost btn-sm" onclick="setDefaultDir('qq')" data-i18n="默认">默认</button>
               </div>
+              <span class="field-hint" data-i18n="点击文本框可直接选择文件夹">点击文本框可直接选择文件夹</span>
             </label>
             <div class="field">
               <div class="field-label" data-i18n="歌曲命名模板">歌曲命名模板</div>
@@ -257,18 +290,26 @@
       <div class="panel settings-note">
         <div class="song-meta" id="settingsNote"></div>
       </div>
-      <div class="login-actions" style="margin-top:16px"><button class="btn btn-primary" onclick="saveSettings()" data-i18n="保存设置">保存设置</button></div>
-      <div class="login-status" id="settingsStatus"></div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.40</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.41</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
     <!-- DOWNLOADS -->
     <section class="view" id="view-downloads">
       <div class="panel">
-        <div class="section-head compact"><div><h2 data-i18n="下载任务">下载任务</h2><p class="muted" id="downloadSub">实时显示下载进度</p></div></div>
-        <div id="downloadList" class="task-list empty-state">暂无下载任务</div>
+        <div class="section-head compact downloads-head">
+          <div><h2 data-i18n="下载任务">下载任务</h2><p class="muted" id="downloadSub">实时显示下载进度</p></div>
+          <button class="btn btn-ghost btn-sm btn-with-icon" id="clearAllTasksBtn" onclick="clearAllTasks()"><morph-icon data-icon="trash-2" data-size="14" data-stroke="2"></morph-icon><span data-i18n="全部清空">全部清空</span></button>
+        </div>
+        <div class="task-section">
+          <div class="task-section-head"><h3 data-i18n="下载中">下载中</h3><span class="task-section-count" id="downloadActiveCount">0</span></div>
+          <div id="downloadActiveList" class="task-list empty-state">暂无下载任务</div>
+        </div>
+        <div class="task-section">
+          <div class="task-section-head"><h3 data-i18n="已下载">已下载</h3><span class="task-section-count" id="downloadDoneCount">0</span></div>
+          <div id="downloadDoneList" class="task-list empty-state">暂无已下载歌曲</div>
+        </div>
       </div>
     </section>
 
@@ -454,6 +495,7 @@
         <div class="play-top-title">COVER FLOW</div>
         <div class="cover-flow-count" id="coverFlowCount">0 / 0</div>
       </div>
+      <button class="play-icon-btn cover-flow-download" id="coverFlowDownload" onclick="coverFlowDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲" aria-label="下载当前歌曲" data-i18n-aria-label="下载当前歌曲"><morph-icon data-icon="download" data-size="18" data-stroke="1.9"></morph-icon></button>
     </div>
     <div class="cover-flow-stage" id="coverFlowStage">
       <div class="cover-flow-glow" id="coverFlowGlow" aria-hidden="true"></div>

@@ -96,6 +96,14 @@ FunctionEnd
 !macroend
 
 Function .onInit
+  ; Only one installer instance may run at a time.  The mutex handle is kept in
+  ; $R9 for the lifetime of the installer process.
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\MusicHub.Setup.v1") p .r9 ?e'
+  Pop $R0
+  ${If} $R0 == 183
+    MessageBox MB_ICONEXCLAMATION|MB_OK "MusicHub 安装程序已在运行，不能重复启动。$\r$\n请先完成当前安装窗口后再试。$\r$\n$\r$\nMusicHub Setup is already running. Please finish the current installation first."
+    Abort
+  ${EndIf}
   StrCpy $CreateDesktopShortcut "1"
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "MusicHub 需要 64 位 Windows 8.1 / 10 / 11。"
@@ -238,6 +246,8 @@ Section "MusicHub" SecMain
 SectionEnd
 
 Section "Uninstall"
+  ; Only MusicHub's own files are removed. Shared dependencies such as the
+  ; Microsoft Edge WebView2 Runtime and system components are never uninstalled.
   SetShellVarContext current
   Delete "$DESKTOP\MusicHub.lnk"
   Delete "$SMPROGRAMS\MusicHub.lnk"

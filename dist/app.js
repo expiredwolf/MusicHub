@@ -22,6 +22,9 @@ const state = {
   defaultDirs: null,
   homePlatform: 'ne',
   searchPlatform: 'ne',
+  searchType: 'song',
+  searchResultsData: null,
+  searchDetail: null,
   libraryPlatform: 'ne',
   libraryScroll: { ne: { liked: 0, playlists: 0 }, qq: { liked: 0, playlists: 0 } },
   lists: {},
@@ -41,7 +44,16 @@ const state = {
   coverColorCache: new Map(),
   loginTab: 'netease',
   loginTimer: null,
+  downloadQueue: [],
+  openTaskActions: '',
+  taskHoldRender: false,
+  taskRenderPending: false,
+  tasksLoaded: false,
+  confirmGroup: null,
 };
+
+let taskSeq = 0;
+let lastPointerType = 'mouse';
 
 const spectrumState = {
   ctx: null, sourceNode: null, splitter: null, silentGain: null,
@@ -143,6 +155,37 @@ function fmtBytes(n) {
   if (n > 1024) return (n / 1024).toFixed(1) + ' KiB';
   return n + ' B';
 }
+// Compact byte label used by download cards ("9.1MB/13.0MB").
+function fmtBytesCompact(n) {
+  n = Number(n) || 0;
+  if (n <= 0) return '0MB';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + 'GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+  if (n >= 1024) return Math.round(n / 1024) + 'KB';
+  return Math.round(n) + 'B';
+}
+function fmtSpeed(bps) {
+  const v = Number(bps) || 0;
+  if (v <= 0) return '';
+  return `${fmtBytesCompact(v)}/s`;
+}
+function fmtEta(sec) {
+  const s = Math.ceil(Number(sec) || 0);
+  if (s <= 0) return '';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+function fmtDateTime(ms) {
+  if (!ms) return '';
+  const d = new Date(Number(ms));
+  if (isNaN(d.getTime())) return '';
+  const p = (v) => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function isTouchUi() {
+  try { return !!(window.matchMedia && window.matchMedia('(hover: none)').matches); } catch (_) { return false; }
+}
 
 // ==================== App version ====================
 // Version source of truth: Cargo.toml / Cargo package version, displayed as v x.x.xx.
@@ -157,7 +200,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.40');
+  const display = formatAppVersion(v || '1.0.41');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -166,7 +209,7 @@ async function loadAppVersion() {
 }
 
 // ==================== Language / localization ====================
-const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建，可点击目录右侧「打开」直接查看；如需保存到同一目录，把两处下载目录改成相同路径即可。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>。';
+const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。';
 function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
   root.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
@@ -183,6 +226,7 @@ function applyStaticI18n(root = document) {
   const optLabels = [
     ['#setCoverflowLyrics', { auto: en ? 'Auto' : '自动', on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
     ['#setSpectrumEnabled', { on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
+    ['#setAutoNumber', { on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
   ];
   for (const [sel, labels] of optLabels) {
     document.querySelectorAll(sel + ' option').forEach(opt => {
@@ -194,22 +238,34 @@ function viewMetaFor(view) {
   switch (view) {
     case 'search': return [tr('搜索下载'), tr('搜索歌曲或粘贴歌曲链接，按设置中的音质下载')];
     case 'library': return [tr('我的音乐'), tr('我喜欢的音乐与我的歌单')];
-    case 'downloads': return [tr('下载任务'), tr('实时显示下载进度')];
+    case 'downloads': return [tr('下载'), tr('实时显示下载进度与已下载歌曲')];
     case 'account': return [tr('账号'), tr('网易云音乐与 QQ 音乐账号信息')];
     case 'settings': return [tr('设置'), tr('分平台配置下载音质、元数据、歌词、命名与保存目录')];
     default: return [tr('发现'), tr('网易云音乐与 QQ 音乐推荐内容')];
   }
 }
 function refreshSearchTexts() {
-  const results = state.lists['searchResults'] || [];
   const status = $('searchStatus');
-  if (!results.length) {
+  const out = $('searchResults');
+  if (!out) return;
+  const detail = state.searchDetail;
+  if (detail) { renderSearchDetail(); return; }
+  const data = state.searchResultsData;
+  if (!data || !data.items || !data.items.length) {
     if (status) status.textContent = tr('下载音质、元数据、歌词及保存目录请在「设置」中配置');
-    $('searchResults').className = 'song-list empty-state';
-    $('searchResults').textContent = tr('输入关键词或粘贴歌曲链接开始搜索');
+    out.classList.remove('hidden');
+    out.className = 'song-list empty-state';
+    out.textContent = data && data.error ? data.error : tr('输入关键词或粘贴歌曲链接开始搜索');
+    return;
+  }
+  if (data.kind === 'song') {
+    out.classList.remove('hidden');
+    renderSongs(out, data.items, tr('没有找到相关歌曲'));
+    if (status) status.textContent = tr('找到 {n} 首歌曲', { n: data.items.length });
   } else {
-    if (status) status.textContent = tr('找到 {n} 首歌曲', { n: results.length });
-    renderSongs($('searchResults'), results, tr('没有找到相关歌曲'));
+    out.classList.remove('hidden');
+    renderSearchCards(out, data.kind, data.items);
+    if (status) status.textContent = data.kind === 'album' ? tr('找到 {n} 张专辑', { n: data.items.length }) : tr('找到 {n} 位艺术家', { n: data.items.length });
   }
 }
 function applyLanguage(lang, opts = {}) {
@@ -253,6 +309,8 @@ function applyLanguage(lang, opts = {}) {
   else if (state.view === 'account') renderAccountView();
   else if (state.view === 'settings') renderSettings();
   if (!$('playQueuePanel').classList.contains('hidden')) renderPlayQueue();
+  renderDownloadNav();
+  if (state.coverFlow && state.coverFlow.open) updateCoverFlowMeta();
 }
 function syncPlayerStaticTexts() {
   const s = state.player.current;
@@ -278,13 +336,7 @@ async function onLanguageChange() {
   state.settings = state.settings || {};
   state.settings.language = lang;
   applyLanguage(lang);
-  const st = $('settingsStatus');
-  try {
-    state.settings = await invoke('save_settings', { settings: state.settings });
-    if (st) { st.textContent = tr('设置已保存'); st.className = 'login-status ok'; }
-  } catch (e) {
-    if (st) { st.textContent = String(e); st.className = 'login-status err'; }
-  }
+  await autoSaveSettings(true);
 }
 
 // ==================== Morphicons ====================
@@ -1169,19 +1221,44 @@ async function batchDownloadSongs(songs, label) {
   if (!songs || !songs.length) { toast(tr('没有可下载的歌曲'), 'err'); return; }
   const ok = await askConfirm(tr('确定批量下载？共{total}首，下载耗时可能较久', { total: songs.length }), tr('批量下载'));
   if (!ok) return;
+  const batchId = `batch-${Date.now()}-${++taskSeq}`;
   toast(tr('开始批量下载{label}：共 {n} 首', { label, n: songs.length }));
   try { await invoke('begin_download_hold'); } catch (_) {}
+  const tasks = [];
+  for (let i = 0; i < songs.length; i++) {
+    const s = songs[i];
+    if (!s) continue;
+    if (s.source === 'qq') state.qqSongs.set(s.mid, s); else cacheSong(s);
+    const t = enqueueSongTask(s, { batchId, batchLabel: label, number: i });
+    if (t) tasks.push(t);
+  }
+  const pendingConfirm = tasks.filter(t => t.status === 'confirm').length;
+  if (pendingConfirm) toast(tr('有 {n} 首歌曲已经下载过，请在「下载」中确认是否再次下载', { n: pendingConfirm }));
   let stoppedByDisk = false;
   let finished = 0;
+  let cancelled = 0;
   const failures = [];
   try {
-    for (const s of songs) {
-      const r = s.source === 'qq'
-        ? (state.qqSongs.set(s.mid, s), await qqDownloadSong(s.mid, { batch: true }))
-        : (cacheSong(s), await downloadSong(s.id, { batch: true }));
-      if (r && r.ok) { finished++; continue; }
-      failures.push({ name: s.name || tr('未知歌曲'), artist: s.artist || '', error: (r && r.error) || tr('下载失败') });
-      if (r && r.diskFull) { stoppedByDisk = true; break; }
+    for (const t of tasks) {
+      const r = await t._promise;
+      if (!r || r.cancelled) { cancelled++; continue; }
+      if (r.ok) { finished++; continue; }
+      failures.push({ name: t.title || tr('未知歌曲'), artist: t.artist || '', error: r.error || tr('下载失败') });
+      if (r.diskFull) {
+        stoppedByDisk = true;
+        // Stop the rest of this batch from starting after the disk is full.
+        state.downloadQueue = state.downloadQueue.filter(k => {
+          const other = state.tasks.find(x => x.key === k);
+          if (!other || other.batchId !== batchId) return true;
+          if (other.status !== 'queued' && other.status !== 'confirm') return true;
+          dropTask(other);
+          const rr = other._resolve; other._resolve = null;
+          if (rr) rr({ ok: false, cancelled: true });
+          return false;
+        });
+        renderTasks();
+        break;
+      }
     }
   } finally {
     try { await invoke('end_download_hold'); } catch (_) {}
@@ -1190,6 +1267,8 @@ async function batchDownloadSongs(songs, label) {
     toast(tr('磁盘空间不足，已自动停止批量下载（已完成 {done}/{total} 首）', { done: finished, total: songs.length }), 'err');
   } else if (failures.length) {
     toast(tr('批量下载完成：成功 {ok} 首，失败 {failed} 首', { ok: finished, failed: failures.length }), 'err');
+  } else if (cancelled) {
+    toast(tr('批量下载已结束：完成 {ok} 首，取消 {cancelled} 首', { ok: finished, cancelled }), 'ok');
   } else {
     toast(tr('{label}批量下载完成', { label }), 'ok');
   }
@@ -1202,44 +1281,284 @@ async function batchDownloadLiked() { await batchDownloadSongs((state.currentLib
 async function batchDownloadCurrentPlaylist() { await batchDownloadSongs(state.currentPlaylistSongs || [], tr('歌单')); }
 
 // ==================== Search / link ====================
+function looksLikeLink(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  const urlMatch = t.match(/https?:\/\/[^\s]+/i);
+  const probe = urlMatch ? urlMatch[0] : t;
+  if (/^https?:\/\//i.test(probe)) return true;
+  if (/^(music\.163\.com|y\.qq\.com|c\.y\.qq\.com|i\.y\.qq\.com|163cn\.tv)\//i.test(probe)) return true;
+  if (/[?&](id|songid|songmid|mid)=\w+/i.test(t)) return true;
+  if (/^[A-Za-z0-9]{14}$/.test(t)) return true;
+  if (/^\d{5,}$/.test(t)) return true;
+  return false;
+}
+function detectLinkPlatform(text) {
+  const t = String(text || '');
+  if (urlMatchHost(t)) {
+    const host = urlMatchHost(t);
+    if (/qq\.com$/i.test(host)) return 'qq';
+    if (/163\.com$|163cn\.tv$/i.test(host)) return 'ne';
+  }
+  if (/songmid=|songid=/i.test(t)) return 'qq';
+  if (/[?&]mid=/i.test(t)) return 'qq';
+  const trimmed = t.trim();
+  if (/^[A-Za-z0-9]{14}$/.test(trimmed)) return 'qq';
+  if (/^\d{5,}$/.test(trimmed)) return 'ne';
+  return '';
+}
+function urlMatchHost(text) {
+  const m = String(text || '').match(/https?:\/\/([^/?#\s]+)/i);
+  if (!m) return '';
+  return m[1].replace(/^[^@]*@/, '').split(':')[0].toLowerCase();
+}
+function extractLinkInput(text) {
+  const t = String(text || '').trim();
+  const url = t.match(/https?:\/\/[^\s]+/i);
+  return url ? url[0] : t;
+}
+function setSearchTypeUi(type) {
+  state.searchType = type === 'album' || type === 'artist' ? type : 'song';
+  document.querySelectorAll('#searchTypeTabs .tab').forEach(x => x.classList.toggle('active', x.dataset.type === state.searchType));
+}
+function resetSearchResults() {
+  closeSearchDetail();
+  state.searchResultsData = null;
+  state.lists['searchResults'] = [];
+  const out = $('searchResults');
+  if (!out) return;
+  out.classList.remove('hidden');
+  out.className = 'song-list empty-state';
+  out.textContent = tr('输入关键词或粘贴歌曲链接开始搜索');
+  const status = $('searchStatus');
+  if (status) status.textContent = tr('下载音质、元数据、歌词及保存目录请在「设置」中配置');
+}
+function renderSearchCardSkeleton(el, n = 6) {
+  if (!el) return;
+  el.classList.remove('hidden');
+  el.className = 'result-grid skeleton-grid';
+  el.innerHTML = Array.from({ length: Math.max(1, n) }, () => `<div class="result-card skeleton-card"><div class="skeleton result-cover"></div><div class="result-info"><div class="skeleton skeleton-line w70"></div><div class="skeleton skeleton-line w45 sm"></div></div></div>`).join('');
+}
+function renderSearchCards(el, kind, items) {
+  const isAlbum = kind === 'album';
+  if (!items || !items.length) {
+    el.className = 'result-grid empty-state';
+    el.textContent = isAlbum ? tr('没有找到相关专辑') : tr('没有找到相关艺术家');
+    return;
+  }
+  el.className = 'result-grid';
+  el.innerHTML = items.map((it, i) => {
+    const pic = it.pic || '';
+    const cover = pic
+      ? `<img class="result-cover lazy-cover" alt="" data-cover-src="${esc(pic)}" decoding="async">`
+      : `<div class="result-cover result-cover-fallback" aria-hidden="true">${isAlbum ? '♪' : '♫'}</div>`;
+    const meta = isAlbum
+      ? [it.artist, it.song_count ? tr('{n} 首', { n: it.song_count }) : '', it.year ? String(it.year) : ''].filter(Boolean).join(' · ')
+      : [it.alias, it.song_count ? tr('{n} 首歌曲', { n: it.song_count }) : '', it.album_count ? tr('{n} 张专辑', { n: it.album_count }) : ''].filter(Boolean).join(' · ');
+    return `<button type="button" class="result-card ${isAlbum ? 'album-card' : 'artist-card'}" onclick="openSearchCard(${i})" aria-label="${esc(it.name || '')}">
+      ${cover}
+      <span class="result-info">
+        <span class="result-name">${esc(it.name || '')}</span>
+        <span class="result-meta">${esc(meta || (isAlbum ? tr('专辑') : tr('艺术家')))}</span>
+      </span>
+      <span class="result-arrow" aria-hidden="true"><morph-icon data-icon="chevron-right" data-size="18" data-stroke="2"></morph-icon></span>
+    </button>`;
+  }).join('');
+  initMorphIcons(el);
+  setupLazyCovers(el);
+}
+
 async function doSearch() {
   const kw = $('searchInput').value.trim();
   if (!kw) { toast(tr('请输入搜索关键词'), 'err'); return; }
-  if (/^https?:\/\//.test(kw) || /^[A-Za-z0-9]{14}$/.test(kw) || /^\d+$/.test(kw)) { return parseLink(); }
+  if (looksLikeLink(kw)) return parseLink();
+  closeSearchDetail();
   const status = $('searchStatus');
   const out = $('searchResults');
+  const type = state.searchType || 'song';
+  const platform = state.searchPlatform === 'qq' ? 'qq' : 'ne';
+  const seq = (doSearch._seq = (doSearch._seq || 0) + 1);
+  out.classList.remove('hidden');
   status.textContent = tr('正在搜索…');
-  renderSkeleton(out, 'song', 6);
+  state.searchResultsData = null;
+  if (type === 'song') renderSkeleton(out, 'song', 6); else renderSearchCardSkeleton(out, 6);
   try {
-    const songs = state.searchPlatform === 'qq'
-      ? await invoke('qq_search', { keyword: kw, limit: 30 })
-      : await invoke('search_songs', { keyword: kw, limit: 30 });
-    renderSongs(out, songs, tr('没有找到相关歌曲'));
-    status.textContent = tr('找到 {n} 首歌曲', { n: songs.length });
-  } catch (e) { status.textContent = ''; renderSongs(out, [], String(e)); toast(String(e), 'err'); }
+    let items, msg;
+    if (type === 'song') {
+      items = platform === 'qq' ? await invoke('qq_search', { keyword: kw, limit: 30 }) : await invoke('search_songs', { keyword: kw, limit: 30 });
+      msg = tr('找到 {n} 首歌曲', { n: items.length });
+    } else if (type === 'album') {
+      items = platform === 'qq' ? await invoke('qq_search_albums', { keyword: kw, limit: 30 }) : await invoke('search_albums', { keyword: kw, limit: 30 });
+      msg = tr('找到 {n} 张专辑', { n: items.length });
+    } else {
+      items = platform === 'qq' ? await invoke('qq_search_artists', { keyword: kw, limit: 30 }) : await invoke('search_artists', { keyword: kw, limit: 30 });
+      msg = tr('找到 {n} 位艺术家', { n: items.length });
+    }
+    if (seq !== doSearch._seq) return;
+    state.searchResultsData = { kind: type, platform, items, keyword: kw };
+    if (type === 'song') renderSongs(out, items, tr('没有找到相关歌曲'));
+    else renderSearchCards(out, type, items);
+    status.textContent = msg;
+  } catch (e) {
+    if (seq !== doSearch._seq) return;
+    status.textContent = '';
+    state.searchResultsData = { kind: type, platform, items: [], keyword: kw, error: String(e) };
+    renderSongs(out, [], String(e));
+    toast(String(e), 'err');
+  }
 }
 
 async function parseLink() {
-  const input = $('searchInput').value.trim();
-  if (!input) { toast(tr('请粘贴歌曲链接或 ID'), 'err'); return; }
+  const raw = $('searchInput').value.trim();
+  if (!raw) { toast(tr('请粘贴歌曲链接或 ID'), 'err'); return; }
+  const input = extractLinkInput(raw);
+  const detected = detectLinkPlatform(raw);
+  if (detected && detected !== state.searchPlatform) {
+    state.searchPlatform = detected;
+    document.querySelectorAll('#searchPlatformTabs .tab').forEach(x => x.classList.toggle('active', x.dataset.platform === detected));
+  }
+  setSearchTypeUi('song');
+  closeSearchDetail();
   const out = $('searchResults');
-  $('searchStatus').textContent = tr('正在解析…');
+  out.classList.remove('hidden');
+  const status = $('searchStatus');
+  const seq = (parseLink._seq = (parseLink._seq || 0) + 1);
+  status.textContent = tr('正在解析…');
+  state.searchResultsData = null;
   renderSkeleton(out, 'song', 1);
   try {
     const song = state.searchPlatform === 'qq'
       ? await invoke('qq_resolve', { input })
       : await invoke('resolve_song', { input });
+    if (seq !== parseLink._seq) return;
     if (song.source === 'qq') state.qqSongs.set(song.mid, song); else cacheSong(song);
+    state.searchResultsData = { kind: 'song', platform: state.searchPlatform, items: [song], keyword: input, link: true };
     renderSongs(out, [song], '');
-    $('searchStatus').textContent = tr('解析成功');
+    status.textContent = tr('解析成功');
     switchView('search');
     $('searchResults').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  } catch (e) { $('searchStatus').textContent = ''; renderSongs(out, [], String(e)); toast(String(e), 'err'); }
+  } catch (e) {
+    if (seq !== parseLink._seq) return;
+    status.textContent = '';
+    renderSongs(out, [], String(e));
+    toast(String(e), 'err');
+  }
+}
+
+async function openSearchCard(idx) {
+  const data = state.searchResultsData;
+  if (!data || (data.kind !== 'album' && data.kind !== 'artist')) return;
+  const it = data.items && data.items[Number(idx)];
+  if (!it) return;
+  const kind = data.kind, platform = data.platform;
+  const detail = { kind, platform, info: it, songs: [], loading: true };
+  state.searchDetail = detail;
+  $('searchResults').classList.add('hidden');
+  renderSearchDetail();
+  const listEl = $('searchDetailList');
+  renderSkeleton(listEl, 'song', 6);
+  $('searchDetail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  try {
+    let res;
+    if (kind === 'album') {
+      res = platform === 'qq' ? await invoke('qq_album_detail', { mid: it.mid }) : await invoke('album_detail', { id: it.id });
+    } else {
+      res = platform === 'qq' ? await invoke('qq_artist_detail', { mid: it.mid }) : await invoke('artist_detail', { id: it.id });
+    }
+    if (state.searchDetail !== detail) return;
+    const songs = (res && res.songs) || [];
+    for (const s of songs) { if (s.source === 'qq') state.qqSongs.set(s.mid, s); else cacheSong(s); }
+    detail.songs = songs;
+    detail.info = Object.assign({}, it, res || {}, {
+      pic: (res && res.pic) || it.pic || '',
+      name: (res && res.name) || it.name || '',
+      artist: (res && res.artist) || it.artist || '',
+      alias: (res && res.alias) || it.alias || '',
+      year: (res && res.year) || it.year || 0,
+      album_count: (res && res.album_count) || it.album_count || 0,
+      song_count: songs.length || (res && res.song_count) || it.song_count || 0,
+    });
+    detail.loading = false;
+    renderSearchDetail();
+  } catch (e) {
+    if (state.searchDetail !== detail) return;
+    detail.loading = false;
+    detail.error = String(e);
+    renderSearchDetail();
+    toast(String(e), 'err');
+  }
+}
+
+function renderSearchDetail() {
+  const d = state.searchDetail;
+  const panel = $('searchDetail'), listEl = $('searchDetailList');
+  if (!panel || !listEl) return;
+  if (!d) {
+    panel.classList.add('hidden');
+    const out = $('searchResults'); if (out) out.classList.remove('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  const it = d.info || {};
+  const isAlbum = d.kind === 'album';
+  $('searchDetailTitle').textContent = it.name || (isAlbum ? tr('专辑') : tr('艺术家'));
+  const cover = $('searchDetailCover');
+  if (cover) {
+    if (it.pic) { cover.src = it.pic; cover.style.display = ''; }
+    else { cover.removeAttribute('src'); cover.style.display = 'none'; }
+  }
+  const metaBits = [];
+  if (isAlbum) {
+    if (it.artist) metaBits.push(tr('艺术家：{name}', { name: it.artist }));
+    if (it.year) metaBits.push(tr('发行年份：{year}', { year: it.year }));
+    if (it.song_count) metaBits.push(tr('共 {n} 首', { n: it.song_count }));
+    if (it.company) metaBits.push(it.company);
+  } else {
+    if (it.alias) metaBits.push(it.alias);
+    if (it.song_count) metaBits.push(tr('共 {n} 首歌曲', { n: it.song_count }));
+    if (it.album_count) metaBits.push(tr('{n} 张专辑', { n: it.album_count }));
+  }
+  $('searchDetailMeta').textContent = metaBits.join(' · ');
+  const desc = $('searchDetailDesc');
+  if (desc) { desc.textContent = it.description || ''; desc.classList.toggle('hidden', !it.description); }
+  const btn = $('searchDetailBatchBtn');
+  if (btn) { btn.disabled = !!d.loading || !d.songs || !d.songs.length; }
+  if (d.error) {
+    state.lists['searchDetailList'] = [];
+    listEl.className = 'song-list empty-state';
+    listEl.textContent = d.error;
+    return;
+  }
+  if (d.loading) return;
+  renderSongs(listEl, d.songs, tr('暂无可下载歌曲'));
+}
+function closeSearchDetail() {
+  state.searchDetail = null;
+  const panel = $('searchDetail'); if (panel) panel.classList.add('hidden');
+  const out = $('searchResults'); if (out) out.classList.remove('hidden');
+}
+function batchDownloadSearchDetail() {
+  const d = state.searchDetail;
+  if (!d || !d.songs || !d.songs.length) { toast(tr('没有可下载的歌曲'), 'err'); return; }
+  const label = (d.info && d.info.name) || (d.kind === 'album' ? tr('专辑') : tr('艺术家'));
+  batchDownloadSongs(d.songs, label);
 }
 
 // ==================== Download ====================
+const DOWNLOAD_CONCURRENCY = 3;
+const DOWNLOAD_HISTORY_KEY = 'musichub.downloadHistory.v1';
+const TASK_ICONS = {
+  pause: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>',
+  play: '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15l12-7.5z"/></svg>',
+  x: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
+  check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
+  retry: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
+};
+
 function showDownloadDoneToast(song, res, batch) {
-  const name = song.name || tr('未知歌曲');
+  const name = song.name || song.title || tr('未知歌曲');
   const folder = res && res.path ? String(res.path).replace(/[\\/][^\\/]*$/, '') : '';
   if (res && res.dir_fallback) {
     toast(tr('下载完成：{name}（原下载目录无效，已自动回退）', { name }), 'ok');
@@ -1249,64 +1568,398 @@ function showDownloadDoneToast(song, res, batch) {
     toast(tr('下载完成：{name}', { name }), 'ok');
   }
 }
-async function downloadSong(songId, opts = {}) {
-  const batch = !!(opts && opts.batch);
-  if (!batch && state.tasks.some(t => t.status === 'running' && t.songId === songId && !t.mid)) {
-    toast(tr('该歌曲正在下载中，请稍候'), 'err');
-    return { ok: false, duplicate: true };
-  }
-  const song = state.songs.get(songId) || { name: tr('歌曲 {id}', { id: songId }), artist: '' };
-  const task = { key: `${songId}-${Date.now()}`, songId, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
-  state.tasks.unshift(task);
-  renderTasks();
-  toast(tr('开始下载：{name}', { name: song.name }));
+
+function loadDownloadHistory() {
+  if (state.tasksLoaded) return;
+  state.tasksLoaded = true;
   try {
-    const res = await invoke('download_song', { songId });
-    task.status = 'done'; task.percent = 100;
-    task.msg = `${trQuality(res.label || res.level || res.quality || '')}${res.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(res.size)}${res.warning ? ' · ' + res.warning : ''}`;
-    task.path = res.path;
-    showDownloadDoneToast(song, res, batch);
-    renderTasks();
-    return { ok: true, res };
+    const raw = JSON.parse(localStorage.getItem(DOWNLOAD_HISTORY_KEY) || '[]');
+    if (!Array.isArray(raw)) return;
+    const seen = new Set();
+    for (const h of raw) {
+      if (!h || !h.key || !h.title || seen.has(h.key)) continue;
+      seen.add(h.key);
+      const size = Number(h.size) || 0;
+      state.tasks.push({
+        key: h.key, source: h.source === 'qq' ? 'qq' : 'ne', songId: Number(h.songId) || 0, mid: h.mid || '',
+        title: h.title, artist: h.artist || '', status: 'done', paused: false, cancelRequested: false,
+        percent: 100, received: size, total: size, speed: 0, eta: 0,
+        stage: '', retryMsg: '', msg: h.msg || '', path: h.path || '', label: h.label || '', size,
+        warning: h.warning || '', degraded: !!h.degraded, batchId: '', batchLabel: '', number: null,
+        completedAt: Number(h.completedAt) || Date.now(), createdAt: Number(h.completedAt) || Date.now(), order: 0, history: true,
+      });
+    }
+  } catch (_) {}
+}
+function persistDownloadHistory() {
+  try {
+    const done = state.tasks.filter(t => t.status === 'done').sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0)).slice(0, 300)
+      .map(t => ({ key: t.key, source: t.source, songId: t.songId || 0, mid: t.mid || '', title: t.title, artist: t.artist || '', path: t.path || '', label: t.label || '', size: t.size || 0, warning: t.warning || '', degraded: !!t.degraded, msg: t.msg || '', completedAt: t.completedAt || 0 }));
+    localStorage.setItem(DOWNLOAD_HISTORY_KEY, JSON.stringify(done));
+  } catch (_) {}
+}
+function findDoneTask(source, songId, mid) {
+  if (source === 'qq') return state.tasks.find(t => t.status === 'done' && t.source === 'qq' && !!t.mid && t.mid === mid);
+  return state.tasks.find(t => t.status === 'done' && t.source !== 'qq' && Number(t.songId) === Number(songId) && Number(songId) > 0);
+}
+function dropTask(task) {
+  const i = state.tasks.indexOf(task);
+  if (i >= 0) state.tasks.splice(i, 1);
+  const qi = state.downloadQueue.indexOf(task.key);
+  if (qi >= 0) state.downloadQueue.splice(qi, 1);
+}
+function resolveTask(task, result) {
+  const r = task && task._resolve;
+  if (task) task._resolve = null;
+  if (r) r(result);
+}
+function enqueueSongTask(song, opts = {}) {
+  const source = song && song.source === 'qq' ? 'qq' : 'ne';
+  const songId = source === 'ne' ? (Number(song && song.id) || 0) : 0;
+  const mid = source === 'qq' ? String((song && song.mid) || '') : '';
+  if ((source === 'qq' && !mid) || (source === 'ne' && !songId)) { toast(tr('无效的歌曲'), 'err'); return null; }
+  const already = findDoneTask(source, songId, mid);
+  const order = ++taskSeq;
+  const task = {
+    key: `t${Date.now()}-${order}-${source}`, source, songId, mid,
+    title: (song && song.name) || (source === 'qq' ? tr('QQ 歌曲 {mid}', { mid }) : tr('歌曲 {id}', { id: songId })),
+    artist: (song && song.artist) || '',
+    status: already ? 'confirm' : 'queued',
+    paused: false, cancelRequested: false,
+    percent: 0, received: 0, total: 0, speed: 0, eta: 0,
+    stage: '', retryMsg: '', msg: '',
+    path: '', label: '', size: 0, warning: '', degraded: false,
+    prevPath: already ? (already.path || '') : '',
+    batchId: opts.batchId || '', batchLabel: opts.batchLabel || '',
+    number: (Number.isInteger(opts.number) ? opts.number : null),
+    completedAt: 0, createdAt: Date.now(), order,
+  };
+  task._promise = new Promise((resolve) => { task._resolve = resolve; });
+  state.tasks.unshift(task);
+  if (already) {
+    if (!state.confirmGroup) state.confirmGroup = { keys: [] };
+    state.confirmGroup.keys.push(task.key);
+  } else {
+    state.downloadQueue.push(task.key);
+  }
+  renderTasks();
+  if (!already) pumpDownloadQueue();
+  return task;
+}
+function confirmReDownload(key) {
+  const task = state.tasks.find(t => t.key === key);
+  if (!task || task.status !== 'confirm') return;
+  task.status = 'queued'; task.createdAt = Date.now(); task.order = ++taskSeq;
+  if (state.confirmGroup) state.confirmGroup.keys = state.confirmGroup.keys.filter(k => k !== key);
+  if (!state.downloadQueue.includes(key)) state.downloadQueue.push(key);
+  renderTasks();
+  pumpDownloadQueue();
+}
+function activeDownloadCount() {
+  return state.tasks.filter(t => t.status === 'running' || t.status === 'queued').length;
+}
+function renderDownloadNav() {
+  const nav = $('navDownloads'), text = $('navDownloadsText'), icon = $('navDownloadsIcon');
+  if (!nav || !text) return;
+  const n = activeDownloadCount();
+  const busy = n > 0;
+  nav.classList.toggle('is-downloading', busy);
+  if (busy) {
+    text.textContent = tr('剩余 {n} 首', { n });
+    nav.title = tr('正在下载 {n} 首歌曲', { n });
+    if (icon) { icon.dataset.icon = 'loader-circle'; setMorphIcon(icon, 'loader-circle', false); }
+  } else {
+    text.textContent = tr('下载');
+    nav.title = tr('下载');
+    if (icon) { icon.dataset.icon = 'download'; setMorphIcon(icon, 'download', false); }
+  }
+}
+function runningTaskCount() { return state.tasks.filter(t => t.status === 'running').length; }
+function pumpDownloadQueue() {
+  while (runningTaskCount() < DOWNLOAD_CONCURRENCY) {
+    let task = null;
+    while (state.downloadQueue.length) {
+      const k = state.downloadQueue.shift();
+      const t = state.tasks.find(x => x.key === k);
+      if (t && t.status === 'queued') { task = t; break; }
+    }
+    if (!task) break;
+    runDownloadTask(task);
+  }
+  renderDownloadNav();
+}
+async function runDownloadTask(task) {
+  if (!task || task.status !== 'queued') return;
+  task.status = 'running'; task.paused = false; task.cancelRequested = false; task.stage = 'preparing'; task.retryMsg = ''; task.speed = 0; task.eta = 0; task.percent = 0; task.received = 0; task.total = 0;
+  task.startedAt = Date.now();
+  renderTasks();
+  let result;
+  try {
+    const args = { taskKey: task.key };
+    if (state.settings && state.settings.auto_number && Number.isInteger(task.number)) args.number = task.number;
+    let res;
+    if (task.source === 'qq') { args.mid = task.mid; res = await invoke('qq_download', args); }
+    else { args.songId = task.songId; res = await invoke('download_song', args); }
+    task.status = 'done'; task.percent = 100; task.paused = false; task.cancelRequested = false; task.speed = 0; task.eta = 0; task.stage = ''; task.retryMsg = ''; task.error = '';
+    task.size = Number(res.size) || task.size || 0;
+    task.received = task.size || task.received; task.total = task.size || task.total;
+    task.label = res.label || res.quality || res.level || '';
+    task.warning = res.warning || ''; task.degraded = !!res.degraded;
+    task.path = res.path || ''; task.completedAt = Date.now(); task.history = false;
+    task.msg = `${trQuality(task.label)}${task.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(task.size)}${task.warning ? ' · ' + task.warning : ''}`;
+    persistDownloadHistory();
+    showDownloadDoneToast(task, res, !!task.batchId);
+    result = { ok: true, res };
   } catch (e) {
     const msg = String(e);
-    task.status = 'error'; task.msg = msg;
-    if (!batch) toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
-    renderTasks();
-    if (!batch) showDownloadErrorSummary(tr('下载失败'), tr('该歌曲暂时无法下载，错误信息如下：'), [{ name: song.name, artist: song.artist || '', error: msg }]);
-    return { ok: false, error: msg, diskFull: msg.includes('磁盘空间不足') };
+    const cancelled = task.cancelRequested || msg.includes('已取消下载');
+    if (cancelled) {
+      dropTask(task);
+      result = { ok: false, cancelled: true };
+    } else {
+      task.status = 'error'; task.paused = false; task.speed = 0; task.eta = 0; task.stage = ''; task.retryMsg = ''; task.msg = msg; task.error = msg;
+      result = { ok: false, error: msg, diskFull: msg.includes('磁盘空间不足') };
+      if (!task.batchId) {
+        toast(tr('下载失败：{name} · {msg}', { name: task.title, msg }), 'err');
+        showDownloadErrorSummary(tr('下载失败'), tr('该歌曲暂时无法下载，错误信息如下：'), [{ name: task.title, artist: task.artist || '', error: msg }]);
+      }
+    }
+  }
+  if (state.openTaskActions === task.key) state.openTaskActions = '';
+  resolveTask(task, result);
+  renderTasks();
+  pumpDownloadQueue();
+}
+async function downloadSong(songId, opts = {}) {
+  const song = state.songs.get(songId) || { id: songId, name: tr('歌曲 {id}', { id: songId }), artist: '' };
+  return enqueueSingleDownload(song, opts);
+}
+async function enqueueSingleDownload(song, opts = {}) {
+  const source = song && song.source === 'qq' ? 'qq' : 'ne';
+  const busy = state.tasks.find(t => (t.status === 'queued' || t.status === 'running') && t.source === source && (source === 'qq' ? t.mid === song.mid : Number(t.songId) === Number(song.id)));
+  if (busy) { toast(tr('该歌曲正在下载中，请稍候'), 'err'); return { ok: false, duplicate: true }; }
+  const pending = state.tasks.find(t => t.status === 'confirm' && t.source === source && (source === 'qq' ? t.mid === song.mid : Number(t.songId) === Number(song.id)));
+  if (pending) {
+    toast(tr('该歌曲已经下载过，请在「下载」中确认是否再次下载'));
+    switchView('downloads');
+    return { ok: false, pendingConfirm: true };
+  }
+  const t = enqueueSongTask(song, { batchId: '', number: null });
+  if (!t) return { ok: false, duplicate: true };
+  if (t.status === 'confirm') {
+    toast(tr('《{name}》已经下载过，请在「下载」中确认是否再次下载', { name: t.title }));
+    switchView('downloads');
+  } else {
+    toast(tr('开始下载：{name}', { name: t.title }));
+  }
+  return t._promise;
+}
+async function togglePauseTask(key) {
+  const task = state.tasks.find(t => t.key === key);
+  if (!task || task.status !== 'running') return;
+  const next = !task.paused;
+  task.paused = next;
+  task.retryMsg = next ? tr('正在暂停…') : tr('正在继续…');
+  if (next) { task.speed = 0; task.eta = 0; }
+  renderTasks();
+  try {
+    const res = await invoke('pause_download', { taskKey: key, paused: next });
+    if ((!res || !res.ok) && task.status === 'running' && task.paused === next) {
+      task.paused = !next; task.retryMsg = ''; renderTasks();
+    }
+  } catch (e) {
+    if (task.status === 'running' && task.paused === next) { task.paused = !next; task.retryMsg = ''; renderTasks(); toast(String(e), 'err'); }
   }
 }
-
+async function cancelTask(key) {
+  const task = state.tasks.find(t => t.key === key);
+  if (!task) return;
+  if (state.openTaskActions === key) state.openTaskActions = '';
+  if (task.status === 'done') return;
+  if (task.status === 'running') {
+    task.cancelRequested = true; task.retryMsg = tr('正在取消…'); task.speed = 0; task.eta = 0;
+    renderTasks();
+    try {
+      const res = await invoke('cancel_download', { taskKey: key });
+      if ((!res || !res.ok) && task.status === 'running') {
+        task.cancelRequested = false; task.retryMsg = ''; renderTasks();
+      }
+    } catch (_) {
+      if (task.status === 'running') { task.cancelRequested = false; task.retryMsg = ''; renderTasks(); }
+    }
+    return;
+  }
+  // queued / confirm / error tasks are removed immediately
+  dropTask(task);
+  if (state.confirmGroup) state.confirmGroup.keys = state.confirmGroup.keys.filter(k => k !== key);
+  resolveTask(task, { ok: false, cancelled: true });
+  renderTasks();
+  pumpDownloadQueue();
+}
+function retryTask(key) {
+  const task = state.tasks.find(t => t.key === key);
+  if (!task || task.status !== 'error') return;
+  task.status = 'queued'; task.msg = ''; task.error = ''; task.percent = 0; task.received = 0; task.total = 0; task.speed = 0; task.eta = 0; task.retryMsg = ''; task.paused = false; task.cancelRequested = false; task.createdAt = Date.now(); task.order = ++taskSeq;
+  task._promise = new Promise((resolve) => { task._resolve = resolve; });
+  if (!state.downloadQueue.includes(key)) state.downloadQueue.push(key);
+  renderTasks();
+  pumpDownloadQueue();
+}
+function removeTask(key) {
+  const task = state.tasks.find(t => t.key === key);
+  if (!task || task.status !== 'done') return;
+  dropTask(task);
+  if (state.openTaskActions === key) state.openTaskActions = '';
+  persistDownloadHistory();
+  renderTasks();
+  toast(tr('已从下载列表移除：{name}', { name: task.title }));
+}
+async function clearAllTasks() {
+  if (!state.tasks.length) return;
+  const active = state.tasks.filter(t => t.status === 'running' || t.status === 'queued' || t.status === 'confirm').length;
+  if (active) {
+    const ok = await askConfirm(tr('有 {n} 个下载中或待确认的任务，全部清空将取消这些下载并移除所有记录，确定继续吗？', { n: active }), tr('全部清空'));
+    if (!ok) return;
+  }
+  state.downloadQueue = [];
+  if (state.confirmGroup) state.confirmGroup = null;
+  const keepRunning = [];
+  for (const t of state.tasks) {
+    if (t.status === 'running') {
+      t.cancelRequested = true; t.retryMsg = tr('正在取消…'); t.speed = 0; t.eta = 0;
+      keepRunning.push(t);
+      invoke('cancel_download', { taskKey: t.key }).catch(() => {});
+    } else {
+      resolveTask(t, { ok: false, cancelled: true });
+    }
+  }
+  state.tasks = keepRunning;
+  state.openTaskActions = '';
+  persistDownloadHistory();
+  renderTasks();
+  renderDownloadNav();
+}
+function onTaskCardClick(event, key) {
+  if (event && event.target && event.target.closest && event.target.closest('button')) return;
+  if (!(lastPointerType === 'touch' || isTouchUi())) return;
+  state.openTaskActions = state.openTaskActions === key ? '' : key;
+  renderTasks();
+}
+function renderActiveTaskCard(t) {
+  const open = state.openTaskActions === t.key;
+  const confirm = t.status === 'confirm';
+  const running = t.status === 'running';
+  const queued = t.status === 'queued';
+  const error = t.status === 'error';
+  const paused = running && t.paused;
+  const cls = `task-card ${t.status}${open ? ' actions-open' : ''}${paused ? ' paused' : ''}${t.cancelRequested ? ' cancelling' : ''}`;
+  let info = '';
+  if (confirm) {
+    info = `<div class="task-confirm-msg">${TASK_ICONS.alert}<span>${tr('该歌曲已经下载过，是否再次下载？')}</span>${t.prevPath ? `<span class="task-prev-path">${esc(t.prevPath)}</span>` : ''}</div>`;
+  } else if (error) {
+    info = `<div class="task-msg err">${esc(t.msg || tr('下载失败'))}</div>`;
+  } else if (queued) {
+    info = `<div class="task-msg">${tr('排队等待下载…')}</div>`;
+  } else if (running) {
+    const prog = (t.total || t.received) ? `${fmtBytesCompact(t.received)}/${t.total ? fmtBytesCompact(t.total) : '?'}` : '';
+    const bits = [];
+    if (prog) bits.push(`<span class="task-bytes">${prog}</span>`);
+    if (t.cancelRequested) bits.push(`<span class="task-state">${tr('正在取消…')}</span>`);
+    else if (paused) bits.push(`<span class="task-state paused">${t.retryMsg || tr('已暂停')}</span>`);
+    else if (t.retryMsg) bits.push(`<span class="task-state retry">${esc(t.retryMsg)}</span>`);
+    else {
+      if (t.speed > 0) bits.push(`<span class="task-speed">${fmtSpeed(t.speed)}</span>`);
+      if (t.eta > 0) bits.push(`<span class="task-eta">${tr('剩余 {time}', { time: fmtEta(t.eta) })}</span>`);
+      if (!prog && !t.speed) bits.push(`<span class="task-state">${tr('正在获取下载链接…')}</span>`);
+    }
+    info = `<div class="task-metrics">${bits.join('')}</div>`;
+  }
+  const pct = error ? 0 : Math.max(0, Math.min(100, Math.round(t.percent || 0)));
+  const pctText = confirm ? tr('待确认') : queued ? tr('排队中') : error ? tr('失败') : paused ? tr('已暂停') : `${pct}%`;
+  let actions = '';
+  if (running) {
+    const pTitle = t.paused ? tr('继续') : tr('暂停');
+    actions += `<button type="button" class="task-action-btn task-pause-btn${t.paused ? ' active' : ''}" onclick="event.stopPropagation();togglePauseTask('${esc(t.key)}')" title="${pTitle}" aria-label="${pTitle}" ${t.cancelRequested ? 'disabled' : ''}>${t.paused ? TASK_ICONS.play : TASK_ICONS.pause}</button>`;
+  }
+  actions += `<button type="button" class="task-action-btn task-cancel-btn" onclick="event.stopPropagation();cancelTask('${esc(t.key)}')" title="${tr('取消')}" aria-label="${tr('取消')}">${TASK_ICONS.x}</button>`;
+  const confirmBtn = confirm ? `<button type="button" class="btn btn-warn btn-sm task-confirm-btn" onclick="event.stopPropagation();confirmReDownload('${esc(t.key)}')">${tr('确认下载')}</button>` : '';
+  const retryBtn = error ? `<button type="button" class="btn btn-ghost btn-sm task-retry-btn" onclick="event.stopPropagation();retryTask('${esc(t.key)}')">${TASK_ICONS.retry}<span>${tr('重试')}</span></button>` : '';
+  const bar = (confirm || error) ? '' : `<div class="progress"><i style="width:${queued ? 0 : pct}%"></i></div>`;
+  return `<div class="${cls}" data-task-key="${esc(t.key)}" onclick="onTaskCardClick(event,'${esc(t.key)}')">
+    <div class="task-row">
+      <div class="task-main">
+        <div class="task-title"><span class="task-title-text">${esc(t.title)}</span>${t.artist ? `<span class="task-artist">${esc(t.artist)}</span>` : ''}</div>
+        ${info}
+      </div>
+      <div class="task-right">
+        <span class="task-pct">${pctText}</span>
+        ${confirmBtn}${retryBtn}
+        <span class="task-actions">${actions}</span>
+      </div>
+    </div>
+    ${bar}
+  </div>`;
+}
+function renderDoneTaskCard(t) {
+  const open = state.openTaskActions === t.key;
+  const folder = t.path ? String(t.path).replace(/[\\/][^\\/]*$/, '') : '';
+  const openBtn = folder ? `<button type="button" class="task-link" onclick="event.stopPropagation();openFolderPath(this.dataset.folder)" data-folder="${esc(folder)}">${tr('打开文件夹')}</button>` : '';
+  const when = fmtDateTime(t.completedAt);
+  const msg = t.msg || `${trQuality(t.label || '')}${t.size ? ' · ' + fmtBytes(t.size) : ''}`;
+  return `<div class="task-card done${open ? ' actions-open' : ''}" data-task-key="${esc(t.key)}" onclick="onTaskCardClick(event,'${esc(t.key)}')">
+    <div class="task-row">
+      <div class="task-main">
+        <div class="task-title"><span class="task-title-text">${esc(t.title)}</span>${t.artist ? `<span class="task-artist">${esc(t.artist)}</span>` : ''}</div>
+        <div class="task-msg">${esc(msg)}</div>
+        <div class="task-path">${t.path ? `<span class="task-path-text">${esc(t.path)}</span>` : ''}${openBtn}${when ? `<span class="task-when">${esc(when)}</span>` : ''}</div>
+      </div>
+      <div class="task-right">
+        <span class="task-done-badge">${TASK_ICONS.check}<span>${tr('已下载')}</span></span>
+        <span class="task-actions">
+          <button type="button" class="task-action-btn task-trash-btn" onclick="event.stopPropagation();removeTask('${esc(t.key)}')" title="${tr('移出列表')}" aria-label="${tr('移出列表')}">${TASK_ICONS.trash}</button>
+        </span>
+      </div>
+    </div>
+  </div>`;
+}
 let tasksRenderTimer = null;
 function scheduleRenderTasks() {
+  if (state.taskHoldRender) { state.taskRenderPending = true; return; }
   if (tasksRenderTimer) return;
-  tasksRenderTimer = setTimeout(() => { tasksRenderTimer = null; renderTasks(); }, 80);
+  tasksRenderTimer = setTimeout(() => {
+    tasksRenderTimer = null;
+    if (state.taskHoldRender) { state.taskRenderPending = true; return; }
+    renderTasks();
+  }, 90);
 }
-
 function renderTasks() {
-  const el = $('downloadList');
+  const activeEl = $('downloadActiveList'), doneEl = $('downloadDoneList');
+  if (!activeEl || !doneEl) return;
+  if (state.openTaskActions && !state.tasks.some(t => t.key === state.openTaskActions)) state.openTaskActions = '';
+  const active = state.tasks.filter(t => t.status !== 'done').sort((a, b) => (a.order || 0) - (b.order || 0));
+  const done = state.tasks.filter(t => t.status === 'done').sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+  const running = active.filter(t => t.status === 'running').length;
+  const queued = active.filter(t => t.status === 'queued').length;
+  const confirming = active.filter(t => t.status === 'confirm').length;
+  const failed = active.filter(t => t.status === 'error').length;
   const sub = $('downloadSub');
-  const running = state.tasks.filter(t => t.status === 'running').length;
-  const done = state.tasks.filter(t => t.status === 'done').length;
-  const failed = state.tasks.filter(t => t.status === 'error').length;
-  if (sub) sub.textContent = state.tasks.length
-    ? tr('正在下载 {running} 首 · 已完成 {done} 首', { running, done }) + (failed ? tr(' · 失败 {failed} 首', { failed }) : '')
-    : tr('实时显示下载进度');
-  if (!state.tasks.length) { el.className = 'task-list empty-state'; el.textContent = tr('暂无下载任务'); return; }
-  el.className = 'task-list';
-  el.innerHTML = state.tasks.map(t => {
-    const folder = t.path ? t.path.replace(/[\\/][^\\/]*$/, '') : '';
-    const openBtn = folder ? ` <button type="button" class="task-link" onclick="openFolderPath(this.dataset.folder)" data-folder="${esc(folder)}">${tr('打开文件夹')}</button>` : '';
-    return `<div class="task ${t.status}">
-    <div class="task-top">
-      <div style="min-width:0"><div class="task-title">${esc(t.title)} <span class="muted small">${esc(t.artist || '')}</span></div>
-      <div class="task-sub">${esc(t.msg || '')}${t.path ? ' · ' + esc(t.path) : ''}${openBtn}</div></div>
-      <div class="muted small">${t.status === 'done' ? tr('完成') : t.status === 'error' ? tr('失败') : (t.percent || 0) + '%'}</div>
-    </div>
-    <div class="progress"><i style="width:${t.status === 'done' ? 100 : (t.percent || 0)}%"></i></div>
-  </div>`;
-  }).join('');
+  if (sub) {
+    const parts = [];
+    if (running) parts.push(tr('正在下载 {n} 首', { n: running }));
+    if (queued) parts.push(tr('排队 {n} 首', { n: queued }));
+    if (confirming) parts.push(tr('待确认 {n} 首', { n: confirming }));
+    if (failed) parts.push(tr('失败 {n} 首', { n: failed }));
+    if (done.length) parts.push(tr('已下载 {n} 首', { n: done.length }));
+    sub.textContent = parts.length ? parts.join(' · ') : tr('实时显示下载进度');
+  }
+  const ac = $('downloadActiveCount'); if (ac) ac.textContent = String(active.length);
+  const dc = $('downloadDoneCount'); if (dc) dc.textContent = String(done.length);
+  if (active.length) { activeEl.className = 'task-list'; activeEl.innerHTML = active.map(renderActiveTaskCard).join(''); }
+  else { activeEl.className = 'task-list empty-state'; activeEl.textContent = tr('暂无下载任务'); }
+  if (done.length) { doneEl.className = 'task-list'; doneEl.innerHTML = done.map(renderDoneTaskCard).join(''); }
+  else { doneEl.className = 'task-list empty-state'; doneEl.textContent = tr('暂无已下载歌曲'); }
+  const clearBtn = $('clearAllTasksBtn'); if (clearBtn) clearBtn.disabled = !state.tasks.length;
+  renderDownloadNav();
 }
 
 // ==================== Login ====================
@@ -1494,32 +2147,9 @@ async function qqLogout() {
 }
 
 async function qqDownloadSong(mid, opts = {}) {
-  const batch = !!(opts && opts.batch);
-  if (!batch && state.tasks.some(t => t.status === 'running' && t.mid === mid)) {
-    toast(tr('该歌曲正在下载中，请稍候'), 'err');
-    return { ok: false, duplicate: true };
-  }
-  const song = state.qqSongs.get(mid) || { name: tr('QQ 歌曲 {mid}', { mid }), artist: '' };
-  const task = { key: `qq-${mid}-${Date.now()}`, mid, songId: 0, title: song.name, artist: song.artist, percent: 0, received: 0, total: 0, status: 'running', msg: tr('准备下载…'), path: '' };
-  state.tasks.unshift(task);
-  renderTasks();
-  toast(tr('开始下载：{name}', { name: song.name }));
-  try {
-    const res = await invoke('qq_download', { mid });
-    task.status = 'done'; task.percent = 100;
-    task.msg = `${trQuality(res.label || res.quality || '')}${res.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(res.size)}${res.warning ? ' · ' + res.warning : ''}`;
-    task.path = res.path;
-    showDownloadDoneToast(song, res, batch);
-    renderTasks();
-    return { ok: true, res };
-  } catch (e) {
-    const msg = String(e);
-    task.status = 'error'; task.msg = msg;
-    if (!batch) toast(tr('下载失败：{name} · {msg}', { name: song.name, msg }), 'err');
-    renderTasks();
-    if (!batch) showDownloadErrorSummary(tr('下载失败'), tr('该歌曲暂时无法下载，错误信息如下：'), [{ name: song.name, artist: song.artist || '', error: msg }]);
-    return { ok: false, error: msg, diskFull: msg.includes('磁盘空间不足') };
-  }
+  const song = state.qqSongs.get(mid) || { mid, source: 'qq', name: tr('QQ 歌曲 {mid}', { mid }), artist: '' };
+  const s = Object.assign({}, song, { source: 'qq', mid });
+  return enqueueSingleDownload(s, opts);
 }
 
 // ==================== Settings ====================
@@ -1546,16 +2176,38 @@ function insertNaming(platform, token) {
   const pos = start + token.length;
   try { input.setSelectionRange(pos, pos); } catch (_) {}
   updateNamingPreview(platform);
+  autoSaveSettings(false);
 }
 function resetNaming(platform) {
   const input = namingInput(platform); if (!input) return;
   input.value = NAMING_DEFAULT;
   updateNamingPreview(platform);
+  autoSaveSettings(false);
 }
 function setDefaultDir(platform) {
   const dirs = state.defaultDirs || {};
   const input = $(platform === 'qq' ? 'setQqDir' : 'setNeDir');
   if (input) input.value = platform === 'qq' ? (dirs.qq || '') : (dirs.ne || '');
+  autoSaveSettings(true);
+}
+let pickingDir = false;
+async function pickDownloadDir(platform) {
+  if (pickingDir) return;
+  pickingDir = true;
+  const input = $(platform === 'qq' ? 'setQqDir' : 'setNeDir');
+  const dirs = state.defaultDirs || {};
+  const current = ((input && input.value.trim()) || (platform === 'qq' ? dirs.qq : dirs.ne) || '').trim();
+  try {
+    const picked = await invoke('pick_folder', {
+      defaultPath: current || null,
+      title: platform === 'qq' ? tr('选择 QQ 音乐下载目录') : tr('选择网易云音乐下载目录'),
+    });
+    if (picked && input) {
+      input.value = picked;
+      await autoSaveSettings(true);
+    }
+  } catch (e) { toast(String(e), 'err'); }
+  finally { pickingDir = false; }
 }
 async function openFolderPath(path) {
   const target = String(path || '').trim();
@@ -1589,6 +2241,7 @@ function renderSettings() {
   set('setLanguage', state.language || s.language || 'zh');
   set('setCoverflowLyrics', s.coverflow_lyrics || 'auto');
   set('setSpectrumEnabled', s.spectrum_enabled === false ? 'off' : 'on');
+  set('setAutoNumber', s.auto_number ? 'on' : 'off');
   const neDir = $('setNeDir'), qqDir = $('setQqDir');
   const musicDefault = tr('默认：系统 Music 文件夹');
   if (neDir) neDir.placeholder = dirs.ne ? tr('默认：{dir}', { dir: dirs.ne }) : musicDefault;
@@ -1597,29 +2250,51 @@ function renderSettings() {
   updateNamingPreview('qq');
 }
 
-async function saveSettings() {
-  const s = {
+// ---------- Auto-saving settings (no explicit save button) ----------
+let settingsSaveTimer = null;
+let settingsSaveSeq = 0;
+function collectSettingsFromDom() {
+  const cur = state.settings || {};
+  return Object.assign({}, cur, {
     netease_quality: $('setNeQuality').value, qq_quality: $('setQqQuality').value,
     netease_metadata: $('setNeMeta').checked, netease_lyrics: $('setNeLyrics').checked, netease_embed_lyrics: $('setNeEmbedLyrics').checked,
     qq_metadata: $('setQqMeta').checked, qq_lyrics: $('setQqLyrics').checked, qq_embed_lyrics: $('setQqEmbedLyrics').checked,
     netease_dir: $('setNeDir').value.trim(), qq_dir: $('setQqDir').value.trim(),
     netease_naming: $('setNeNaming').value.trim() || NAMING_DEFAULT, qq_naming: $('setQqNaming').value.trim() || NAMING_DEFAULT,
-    language: $('setLanguage') ? $('setLanguage').value : state.language,
-    coverflow_lyrics: $('setCoverflowLyrics') ? $('setCoverflowLyrics').value : 'auto',
-    spectrum_enabled: $('setSpectrumEnabled') ? $('setSpectrumEnabled').value !== 'off' : true,
-  };
+    language: $('setLanguage') ? $('setLanguage').value : (cur.language || state.language || 'zh'),
+    coverflow_lyrics: $('setCoverflowLyrics') ? $('setCoverflowLyrics').value : (cur.coverflow_lyrics || 'auto'),
+    spectrum_enabled: $('setSpectrumEnabled') ? $('setSpectrumEnabled').value !== 'off' : (cur.spectrum_enabled !== false),
+    auto_number: $('setAutoNumber') ? $('setAutoNumber').value === 'on' : !!cur.auto_number,
+  });
+}
+function setSettingsStatus(text, cls = 'ok') {
   const st = $('settingsStatus');
-  // If the spectrum was just switched on, unlock the AudioContext during
-  // this click gesture before the async settings save completes.
+  if (!st) return;
+  st.textContent = text || '';
+  st.className = 'login-status settings-autosave-status' + (text ? ' ' + cls : '');
+}
+async function autoSaveSettings(immediate = false) {
+  if (settingsSaveTimer) { clearTimeout(settingsSaveTimer); settingsSaveTimer = null; }
+  if (!immediate) {
+    settingsSaveTimer = setTimeout(() => { settingsSaveTimer = null; autoSaveSettings(true); }, 320);
+    return;
+  }
+  const s = collectSettingsFromDom();
+  const seq = ++settingsSaveSeq;
+  // Unlock the AudioContext during the user gesture when the spectrum is enabled.
   if (s.spectrum_enabled) warmSpectrumAudio();
   try {
-    state.settings = await invoke('save_settings', { settings: s });
-    renderSettings();
+    const saved = await invoke('save_settings', { settings: s });
+    if (seq !== settingsSaveSeq) return;
+    state.settings = saved;
     if (state.coverFlow && state.coverFlow.open) syncCoverFlowLyric(true);
     applySpectrumSetting();
-    st.textContent = tr('设置已保存'); st.className = 'login-status ok';
-    toast(tr('设置已保存'), 'ok');
-  } catch (e) { st.textContent = String(e); st.className = 'login-status err'; }
+    setSettingsStatus(tr('已自动保存'), 'ok');
+    clearTimeout(autoSaveSettings._hide);
+    autoSaveSettings._hide = setTimeout(() => { if (seq === settingsSaveSeq) setSettingsStatus('', 'ok'); }, 2200);
+  } catch (e) {
+    if (seq === settingsSaveSeq) { setSettingsStatus(String(e), 'err'); toast(String(e), 'err'); }
+  }
 }
 
 // ==================== Player ====================
@@ -1818,7 +2493,10 @@ function fillPlayerQuality(source, prefer) {
   const list = source === 'qq' ? QQ_QUALITIES : NE_QUALITIES;
   const def = prefer || (source === 'qq' ? (state.settings && state.settings.qq_quality) : (state.settings && state.settings.netease_quality)) || list[0][0];
   const val = list.some(([v]) => v === def) ? def : list[0][0];
-  const opts = list.map(([v, l]) => `<option value="${v}">${esc(trQuality(l))}</option>`).join('');
+  // Playback quality selectors show only the quality name (e.g. 无损 / 臻品音质),
+  // without bit depth, sample rate or container details.
+  const shortQuality = (label) => String(label).replace(/\s+\d+bit\s+.*$/i, '').trim();
+  const opts = list.map(([v, l]) => `<option value="${v}">${esc(trQuality(shortQuality(l)))}</option>`).join('');
   const sel = $('playerQuality'), ps = $('playQualitySelect');
   sel.innerHTML = opts; sel.value = val; sel.dataset.source = source;
   if (ps) { ps.innerHTML = opts; ps.value = val; ps.dataset.source = source; }
@@ -2024,6 +2702,37 @@ function applyCoverFlowGlow(color) {
   const flow = $('coverFlow'), glow = $('coverFlowGlow');
   if (flow) flow.style.setProperty('--cf-rgb', rgb);
   if (glow) glow.style.setProperty('--cf-rgb', rgb);
+}
+
+let cfMouseTimer = 0;
+function clearCoverFlowMouseTimer() {
+  if (cfMouseTimer) { clearTimeout(cfMouseTimer); cfMouseTimer = 0; }
+}
+// Show the top-right download button while the mouse is active in Cover Flow
+// and hide it again after a short idle period.  Touch pointers are ignored.
+function onCoverFlowMouseActivity(e) {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open) return;
+  if (e && e.pointerType && e.pointerType !== 'mouse') return;
+  const flow = $('coverFlow');
+  if (!flow) return;
+  flow.classList.add('cf-mouse-active');
+  clearCoverFlowMouseTimer();
+  cfMouseTimer = setTimeout(() => {
+    cfMouseTimer = 0;
+    const el = $('coverFlow');
+    if (el) el.classList.remove('cf-mouse-active');
+  }, 2600);
+}
+function coverFlowDownload() {
+  const cf = state.coverFlow;
+  if (!cf || !cf.open || !cf.queue.length) return;
+  const idx = Math.max(0, Math.min(cf.queue.length - 1, cf.displayIndex ?? cf.index));
+  const s = cf.queue[idx];
+  if (!s) return;
+  onCoverFlowMouseActivity();
+  if (s.source === 'qq') { state.qqSongs.set(s.mid, s); qqDownloadSong(s.mid); }
+  else { cacheSong(s); downloadSong(s.id); }
 }
 
 function updateCoverFlowMeta(displayIndex) {
@@ -2434,7 +3143,8 @@ function openCoverFlow() {
   const pv = $('playView');
   if (pv) pv.classList.add('cover-flow-open');
   const flow = $('coverFlow');
-  if (flow) flow.classList.remove('hidden', 'cf-dragging', 'cf-paused');
+  if (flow) flow.classList.remove('hidden', 'cf-dragging', 'cf-paused', 'cf-mouse-active');
+  clearCoverFlowMouseTimer();
   clearCoverFlowTrack();
   applyCoverFlowGlow(DEFAULT_THEME);
   layoutCoverFlow();
@@ -2448,9 +3158,10 @@ function closeCoverFlow() {
   cancelCoverFlowSlide();
   cfDrag = null;
   cancelCoverFlowDragRaf();
+  clearCoverFlowMouseTimer();
   const flow = $('coverFlow');
   if (flow) flow.classList.add('hidden');
-  if (flow) flow.classList.remove('cf-dragging');
+  if (flow) flow.classList.remove('cf-dragging', 'cf-mouse-active');
   const pv = $('playView');
   if (pv) pv.classList.remove('cover-flow-open');
   clearCoverFlowTrack();
@@ -2515,7 +3226,7 @@ function applyCoverFlowLiveDrag() {
   const geom = cf.geom;
   const len = cf.queue.length;
   if (!geom || !len) return;
-  const unit = Math.max(110, geom.size * 0.5);
+  const unit = cfDrag.unit || Math.max(80, geom.size * 0.44);
   let center = cf.index - cfDrag.dx / unit;
   const maxCenter = len - 1;
   if (center < 0) center *= 0.35;
@@ -2530,6 +3241,13 @@ function scheduleCoverFlowLiveDrag() {
   cfDragRaf = requestAnimationFrame(applyCoverFlowLiveDrag);
 }
 
+function cfDragUnit(pointerType, size) {
+  // Touch drags map finger travel to cover movement more directly (and with a
+  // smaller unit than before) so covers stay glued to the finger; mouse drags
+  // keep a slightly calmer ratio.
+  return pointerType === 'touch' ? Math.max(62, size * 0.33) : Math.max(86, size * 0.44);
+}
+
 function onCoverFlowPointerDown(e) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
@@ -2537,9 +3255,13 @@ function onCoverFlowPointerDown(e) {
   cancelCoverFlowSlide();
   cancelCoverFlowDragRaf();
   const now = performance.now();
+  const geom = cf.geom || { size: cf.size || 300 };
+  const pointerType = e.pointerType || 'mouse';
   cfDrag = {
-    id: e.pointerId, startX: e.clientX, startY: e.clientY, dx: 0,
+    id: e.pointerId, pointerType, startX: e.clientX, startY: e.clientY, dx: 0,
     active: false, lastX: e.clientX, lastT: now, lastMoveT: now, vel: 0,
+    samples: [{ x: e.clientX, t: now }],
+    unit: cfDragUnit(pointerType, geom.size || cf.size || 300),
     center: cf.index,
   };
 }
@@ -2548,12 +3270,13 @@ function onCoverFlowPointerMove(e) {
   if (!cfDrag || e.pointerId !== cfDrag.id) return;
   let dx = e.clientX - cfDrag.startX;
   const dy = e.clientY - cfDrag.startY;
+  const threshold = cfDrag.pointerType === 'touch' ? 5 : 8;
   if (!cfDrag.active) {
-    if (Math.abs(dx) < 8) return;
-    if (Math.abs(dy) > Math.abs(dx) * 1.1) { cfDrag = null; return; }
+    if (Math.abs(dx) < threshold) return;
+    if (Math.abs(dy) > Math.abs(dx) * 1.15) { cfDrag = null; return; }
     cfDrag.active = true;
     // Re-anchor at the activation point so live movement starts smoothly with
-    // no 8px jump; covers now follow the pointer/finger in real time.
+    // no jump; covers then follow the pointer/finger immediately.
     cfDrag.startX = e.clientX;
     cfDrag.startY = e.clientY;
     dx = 0;
@@ -2561,6 +3284,7 @@ function onCoverFlowPointerMove(e) {
     cfDrag.lastT = performance.now();
     cfDrag.lastMoveT = cfDrag.lastT;
     cfDrag.vel = 0;
+    cfDrag.samples = [{ x: e.clientX, t: cfDrag.lastT }];
     const stage = $('coverFlowStage');
     const flow = $('coverFlow');
     if (stage && stage.setPointerCapture) { try { stage.setPointerCapture(e.pointerId); } catch (_) {} }
@@ -2569,12 +3293,18 @@ function onCoverFlowPointerMove(e) {
     const now = performance.now();
     const dt = Math.max(1, now - cfDrag.lastT);
     const instV = (e.clientX - cfDrag.lastX) / dt; // px per ms
-    cfDrag.vel = cfDrag.vel * 0.6 + instV * 0.4;
+    cfDrag.vel = cfDrag.vel * 0.55 + instV * 0.45;
     cfDrag.lastX = e.clientX;
     cfDrag.lastT = now;
     cfDrag.lastMoveT = now;
+    cfDrag.samples.push({ x: e.clientX, t: now });
+    // Keep only the last ~110 ms of movement for a stable fling velocity.
+    while (cfDrag.samples.length > 2 && now - cfDrag.samples[0].t > 110) cfDrag.samples.shift();
     cfDrag.dx = dx;
-    scheduleCoverFlowLiveDrag();
+    // Apply synchronously inside the pointer event rather than waiting for the
+    // next animation frame: this removes a frame of lag and feels more responsive.
+    cancelCoverFlowDragRaf();
+    applyCoverFlowLiveDrag();
   }
   if (e.cancelable) e.preventDefault();
 }
@@ -2603,19 +3333,40 @@ function endCoverFlowDrag(e) {
   if (!cf || !cf.open) return;
   cf.dragJustEnded = performance.now();
   const geom = cf.geom || { size: cf.size || 300, step: (cf.size || 300) * 0.64, spread: (cf.size || 300) * 0.30, range: cf.range || 3 };
-  const unit = Math.max(110, geom.size * 0.5);
+  const unit = drag.unit || Math.max(80, geom.size * 0.44);
   const len = cf.queue.length;
   if (!len) return;
   const dx = drag.dx;
-  const idle = performance.now() - drag.lastMoveT;
-  const speed = idle <= 160 ? drag.vel : 0;
-  const extraPx = Math.max(0, Math.abs(speed) - 0.5) * 120;
-  const momentum = speed === 0 ? 0 : (-Math.sign(speed)) * extraPx / unit;
+  const now = performance.now();
+  const idle = now - drag.lastMoveT;
+  let speed = 0;
+  if (idle <= 140) {
+    const samples = drag.samples || [];
+    if (samples.length >= 2) {
+      const first = samples[0], last = samples[samples.length - 1];
+      const dt = Math.max(1, last.t - first.t);
+      speed = (last.x - first.x) / dt;
+    } else {
+      speed = drag.vel;
+    }
+  }
+  const absSpeed = Math.abs(speed);
+  const isTouch = drag.pointerType === 'touch';
+  // Momentum: projected fling distance grows linearly with flick speed, and
+  // harder swipes get an extra boost so a strong flick can skip many covers.
+  let momentum = 0;
+  if (absSpeed > 0.16) {
+    const flingMs = isTouch ? 380 : 310;
+    const boostMs = absSpeed > 0.9 ? (isTouch ? 560 : 380) * (absSpeed - 0.9) : 0;
+    const projectedPx = absSpeed * flingMs + boostMs;
+    momentum = -Math.sign(speed) * Math.min(60 * unit, projectedPx / unit);
+  }
   let targetFloat = (cf.index - dx / unit) + momentum;
-  if (Math.abs(dx) < 12 && Math.abs(momentum) < 0.3) targetFloat = cf.index;
+  if (Math.abs(dx) < 10 && absSpeed < 0.25) targetFloat = cf.index;
   const target = Math.max(0, Math.min(len - 1, Math.round(targetFloat)));
   if (target !== cf.index) {
-    setCoverFlowIndex(target);
+    if (Math.abs(target - cf.index) >= 2) animateCoverFlowTo(target);
+    else setCoverFlowIndex(target);
   } else {
     layoutCoverFlow();
   }
@@ -3762,6 +4513,56 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('confirmModal').addEventListener('click', (e) => { if (e.target.id === 'confirmModal') closeConfirm(false); });
   $('cookieExportModal').addEventListener('click', (e) => { if (e.target.id === 'cookieExportModal') closeCookieExport(false); });
   $('searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+  // Pasting a song link into the search box resolves it automatically.
+  $('searchInput').addEventListener('paste', () => {
+    setTimeout(() => {
+      const v = $('searchInput').value.trim();
+      if (looksLikeLink(v)) parseLink();
+    }, 40);
+  });
+  document.querySelectorAll('#searchTypeTabs .tab').forEach(b => b.addEventListener('click', () => {
+    const type = b.dataset.type || 'song';
+    if (state.searchType === type) return;
+    setSearchTypeUi(type);
+    resetSearchResults();
+    const kw = $('searchInput').value.trim();
+    if (kw && !looksLikeLink(kw)) doSearch();
+  }));
+  // Track the last pointer type so task cards can reveal their action buttons
+  // on a touch tap (and keep them hidden until hover with a mouse).
+  document.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, { capture: true, passive: true });
+  // Settings auto-save (no explicit save button anymore).
+  ['setNeQuality', 'setQqQuality', 'setNeMeta', 'setNeLyrics', 'setNeEmbedLyrics', 'setQqMeta', 'setQqLyrics', 'setQqEmbedLyrics', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => autoSaveSettings(true));
+  });
+  ['setNeNaming', 'setQqNaming'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('input', () => { updateNamingPreview(id === 'setQqNaming' ? 'qq' : 'ne'); autoSaveSettings(false); });
+  });
+  // Hold task list re-rendering while a pointer is pressed so tap/click on a
+  // task action button is never lost to a progress re-render.
+  ['downloadActiveList', 'downloadDoneList'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('pointerdown', () => { state.taskHoldRender = true; });
+  });
+  const releaseTaskHold = () => {
+    if (!state.taskHoldRender) return;
+    state.taskHoldRender = false;
+    if (state.taskRenderPending) { state.taskRenderPending = false; setTimeout(renderTasks, 40); }
+  };
+  window.addEventListener('pointerup', releaseTaskHold);
+  window.addEventListener('pointercancel', releaseTaskHold);
+  // Tapping outside an open task card closes its revealed action buttons.
+  document.addEventListener('pointerdown', (e) => {
+    if (!state.openTaskActions) return;
+    if (e.target && e.target.closest && e.target.closest('.task-card')) return;
+    state.openTaskActions = '';
+    if (state.view === 'downloads') renderTasks();
+  }, { capture: true, passive: true });
   window.addEventListener('wheel', onPlayerLyricWheel, { passive: false });
   const bindLibraryScroll = (id, key) => {
     const el = $(id);
@@ -3794,7 +4595,20 @@ window.addEventListener('DOMContentLoaded', async () => {
     }));
   };
   bindPlatform('homePlatformTabs', 'homePlatform', () => loadHomeContent(false));
-  bindPlatform('searchPlatformTabs', 'searchPlatform');
+  bindPlatform('searchPlatformTabs', 'searchPlatform', () => {
+    closeSearchDetail();
+    const kw = $('searchInput').value.trim();
+    if (kw && !looksLikeLink(kw)) doSearch();
+    else if (!kw || !looksLikeLink(kw)) {
+      state.searchResultsData = null;
+      const out = $('searchResults');
+      if (out && !state.lists['searchResults']) {
+        out.classList.remove('hidden');
+        out.className = 'song-list empty-state';
+        out.textContent = tr('输入关键词或粘贴歌曲链接开始搜索');
+      }
+    }
+  });
   bindPlatform('libraryPlatformTabs', 'libraryPlatform', () => loadLibrary(false));
 
   const pb = $('playerBar');
@@ -3911,6 +4725,16 @@ window.addEventListener('DOMContentLoaded', async () => {
     cfStage.addEventListener('lostpointercapture', endCoverFlowDrag);
     cfStage.addEventListener('dragstart', (e) => e.preventDefault());
   }
+  const cfFlow = $('coverFlow');
+  if (cfFlow) {
+    // Mouse movement reveals the top-right download button; it hides again after idle.
+    cfFlow.addEventListener('pointermove', onCoverFlowMouseActivity, { passive: true });
+    cfFlow.addEventListener('pointerdown', onCoverFlowMouseActivity, { passive: true });
+    cfFlow.addEventListener('pointerleave', () => {
+      const cf = state.coverFlow;
+      if (cf && cf.open) { clearCoverFlowMouseTimer(); cfFlow.classList.remove('cf-mouse-active'); }
+    });
+  }
 
   try {
     await listen('close-blocked', (ev) => {
@@ -3949,14 +4773,41 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     await listen('download-progress', (ev) => {
       const p = ev.payload || {};
-      const t = state.tasks.find(x => x.status === 'running' && ((p.mid && x.mid === p.mid) || (!p.mid && x.songId === p.song_id)));
-      if (t) {
-        t.percent = p.percent || 0; t.received = p.received || 0; t.total = p.total || 0;
-        t.msg = `${fmtBytes(t.received)} / ${t.total ? fmtBytes(t.total) : '?'}`;
-        scheduleRenderTasks();
+      let t = null;
+      if (p.task_key) t = state.tasks.find(x => x.key === p.task_key);
+      if (!t) t = state.tasks.find(x => x.status === 'running' && ((p.mid && x.mid === p.mid) || (!p.mid && !x.mid && Number(x.songId) === Number(p.song_id))));
+      if (!t || t.status !== 'running') return;
+      if (typeof p.received === 'number') t.received = p.received;
+      if (typeof p.total === 'number' && p.total > 0) t.total = p.total;
+      if (typeof p.percent === 'number') t.percent = p.percent;
+      if (p.stage === 'error') {
+        if (p.error) t.retryMsg = String(p.error);
+      } else if (p.stage === 'paused') {
+        t.paused = true; t.stage = 'paused'; t.speed = 0; t.eta = 0; t.retryMsg = '';
+        if (t.cancelRequested) t.retryMsg = tr('正在取消…');
+      } else if (p.stage === 'resumed') {
+        t.paused = false; t.stage = 'downloading'; t.retryMsg = '';
+      } else if (p.stage === 'downloading') {
+        t.stage = 'downloading';
+        if (!t.paused && !t.cancelRequested) {
+          t.retryMsg = '';
+          if (typeof p.speed === 'number') t.speed = p.speed;
+          t.eta = (p.eta !== null && p.eta !== undefined) ? Number(p.eta) : 0;
+        }
+      } else if (p.stage === 'retry') {
+        t.stage = 'retry'; t.speed = 0; t.eta = 0;
+        if (!t.paused && !t.cancelRequested) t.retryMsg = p.message || tr('网络波动，正在自动重试…');
+        if (!t.cancelRequested) t.paused = false;
+      } else if (p.stage === 'resuming') {
+        t.stage = 'resuming';
+        if (!t.paused && !t.cancelRequested) t.retryMsg = p.message || tr('连接中断，正在续传…');
       }
+      scheduleRenderTasks();
     });
   } catch (_) {}
+  loadDownloadHistory();
+  renderTasks();
+  renderDownloadNav();
   if (state.settings) fillPlayerQuality(state.player.current ? songSource(state.player.current) : 'ne');
   await refreshSession();
   await qqRefresh();

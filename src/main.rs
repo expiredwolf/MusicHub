@@ -8,11 +8,16 @@ mod qrc;
 mod store;
 mod tagger;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio::sync::watch;
 use regex::Regex;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -1290,6 +1295,7 @@ struct Settings {
     language: String,
     coverflow_lyrics: String,
     spectrum_enabled: bool,
+    auto_number: bool,
 }
 
 fn default_naming() -> String { "{title} - {artist}".into() }
@@ -1314,6 +1320,7 @@ impl Default for Settings {
             language: "zh".into(),
             coverflow_lyrics: "auto".into(),
             spectrum_enabled: true,
+            auto_number: false,
         }
     }
 }
@@ -1710,6 +1717,60 @@ fn show_cookie_file_dialog(owner_raw: Option<isize>, mode: CookieDialogMode) -> 
     })
 }
 
+/// Show the modern Windows Explorer folder picker (used by the settings page
+/// when the download directory text box is clicked).
+fn show_folder_dialog(owner_raw: Option<isize>, default_path: Option<String>, title: Option<String>) -> Result<Option<String>, String> {
+    use windows::core::{IUnknown, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
+        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    const CANCELLED: u32 = 0x800704C7;
+    let initial = default_path.unwrap_or_default();
+    let title_text = title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "选择文件夹".to_string());
+    run_sta_dialog(move || {
+        let owner = owner_raw.map(|v| HWND(v as *mut core::ffi::c_void));
+        let title_w = wide_null(&title_text);
+        let ok_w = wide_null("选择文件夹");
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("无法打开文件夹选择窗口: {e}"))?;
+            let opts = dialog.GetOptions().unwrap_or_default();
+            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .map_err(|e| format!("无法初始化文件夹选择窗口: {e}"))?;
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _ = dialog.SetOkButtonLabel(PCWSTR(ok_w.as_ptr()));
+            if !initial.trim().is_empty() {
+                let init_w = wide_null(initial.trim());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(init_w.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            match dialog.Show(owner) {
+                Ok(()) => {}
+                Err(e) if e.code().0 as u32 == CANCELLED => return Ok(None),
+                Err(e) => return Err(format!("文件夹选择窗口打开失败: {e}")),
+            }
+            let item: IShellItem = dialog.GetResult().map_err(|e| format!("无法获取所选文件夹: {e}"))?;
+            let display = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| format!("无法读取所选文件夹路径: {e}"))?;
+            let path = display.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(display.0 as *const core::ffi::c_void));
+            if path.trim().is_empty() { return Err("所选文件夹路径为空".into()); }
+            Ok(Some(path))
+        }
+    })
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle, default_path: Option<String>, title: Option<String>) -> Result<Option<String>, String> {
+    let owner_raw = main_window_owner_raw(&app);
+    tauri::async_runtime::spawn_blocking(move || show_folder_dialog(owner_raw, default_path, title))
+        .await
+        .map_err(|e| format!("文件夹选择线程异常: {e}"))?
+}
+
 #[tauri::command]
 async fn export_cookie_bundle(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let (netease_cookie, qq_raw) = {
@@ -2023,6 +2084,26 @@ async fn search_songs(state: State<'_, AppState>, keyword: String, limit: Option
 }
 
 #[tauri::command]
+async fn search_albums(state: State<'_, AppState>, keyword: String, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    netease::search_albums(&state.client, &keyword, limit.unwrap_or(30).min(60), &cookie_of(&state)).await
+}
+
+#[tauri::command]
+async fn search_artists(state: State<'_, AppState>, keyword: String, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    netease::search_artists(&state.client, &keyword, limit.unwrap_or(30).min(60), &cookie_of(&state)).await
+}
+
+#[tauri::command]
+async fn album_detail(state: State<'_, AppState>, id: i64) -> Result<Value, String> {
+    netease::album_detail(&state.client, id, &cookie_of(&state)).await
+}
+
+#[tauri::command]
+async fn artist_detail(state: State<'_, AppState>, id: i64) -> Result<Value, String> {
+    netease::artist_detail(&state.client, id, &cookie_of(&state)).await
+}
+
+#[tauri::command]
 async fn resolve_song(state: State<'_, AppState>, input: String) -> Result<Value, String> {
     let id = resolve_song_id(&state.client, &input).await?;
     let raw = netease::raw_song_detail(&state.client, id, &cookie_of(&state)).await?;
@@ -2060,18 +2141,6 @@ fn lofty_supported_ext(ext: &str) -> bool {
 }
 
 static DOWNLOAD_FINALIZE_LOCK: Mutex<()> = Mutex::new(());
-static DOWNLOAD_PART_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-/// Each invocation writes to its own temporary `.part` file so concurrent
-/// downloads (even of the same song) can never overwrite each other's stream.
-fn unique_part_path(dir: &std::path::Path, ext: &str) -> PathBuf {
-    let seq = DOWNLOAD_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    dir.join(format!(".musichub-{}-{}-{}.{}.part", std::process::id(), nanos, seq, ext))
-}
 
 /// Publish a completed `.part` file under a unique final name.  The lock keeps
 /// two concurrent downloads of the same song from choosing the same filename.
@@ -2091,11 +2160,714 @@ fn finalize_download(part: &std::path::Path, dir: &std::path::Path, base: &str, 
     Ok(path)
 }
 
+// ==================== Resilient download engine ====================
+//
+// Weak-network friendly downloader used by both NetEase and QQ Music:
+//  * dedicated HTTP client without a whole-request deadline (only a per-read
+//    idle timeout), so large lossless files never fail just because the link
+//    is slow;
+//  * keeps a deterministic `.part` file and resumes with HTTP Range requests
+//    after disconnects, stalls, network switches or app restarts;
+//  * retries with exponential backoff while no bytes are arriving (progress
+//    resets the retry budget, so slow-but-steady connections finish);
+//  * refreshes expired CDN links and starts over if the remote file changed;
+//  * supports cancel (drops the partial file) and pause/resume (keeps it).
+
+enum DlError { Cancelled, Fatal(String) }
+
+enum StreamEnd {
+    Complete,
+    Paused,
+    Interrupted(String),
+    Fatal(String),
+}
+
+#[derive(Debug, Clone)]
+struct DlEvent {
+    stage: &'static str,
+    received: u64,
+    total: u64,
+    percent: u32,
+    speed: f64,
+    eta: Option<u64>,
+    attempt: u32,
+    delay_ms: Option<u64>,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+fn dl_pct(received: u64, total: u64) -> u32 {
+    if total > 0 { ((received.min(total) as f64 / total as f64) * 100.0).floor() as u32 } else { 0 }
+}
+
+impl DlEvent {
+    fn simple(stage: &'static str, received: u64, total: u64, message: Option<&str>, error: Option<&str>) -> Self {
+        Self {
+            stage, received, total, percent: dl_pct(received, total), speed: 0.0, eta: None, attempt: 0, delay_ms: None,
+            message: message.map(str::to_string), error: error.map(str::to_string),
+        }
+    }
+}
+
+fn dl_env_u64(name: &str, default: u64, min: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v >= min).unwrap_or(default)
+}
+
+fn dl_idle_timeout() -> Duration { Duration::from_secs(dl_env_u64("MUSIC_HUB_DL_IDLE_SECS", 30, 1)) }
+fn dl_max_no_progress() -> u32 { dl_env_u64("MUSIC_HUB_DL_RETRIES", 10, 0).min(60) as u32 }
+fn dl_backoff_base_ms() -> u64 { dl_env_u64("MUSIC_HUB_DL_BACKOFF_MS", 1000, 10) }
+fn dl_progress_ms() -> u64 { dl_env_u64("MUSIC_HUB_DL_PROGRESS_MS", 160, 30) }
+
+fn dl_retry_delay(fail: u32) -> Duration {
+    const STEPS: [u64; 12] = [1, 2, 3, 5, 8, 12, 16, 20, 25, 30, 40, 60];
+    let idx = (fail.saturating_sub(1) as usize).min(STEPS.len() - 1);
+    let base = dl_backoff_base_ms();
+    let ms = base.saturating_mul(STEPS[idx]);
+    let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64).unwrap_or(0) % (base / 4 + 1);
+    Duration::from_millis(ms + jitter)
+}
+
+/// Dedicated client for audio downloads.  `read_timeout` is per read (resets on
+/// every chunk) and there is no overall request timeout, unlike the API client.
+fn media_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(dl_idle_timeout())
+            .pool_idle_timeout(Duration::from_secs(20))
+            .http1_only()
+            .tcp_keepalive(Some(Duration::from_secs(20)))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .build()
+            .expect("media client")
+    })
+}
+
+struct DownloadControl {
+    id: u64,
+    cancel: watch::Sender<bool>,
+    pause: watch::Sender<bool>,
+}
+
+static DOWNLOAD_CONTROLS: OnceLock<Mutex<HashMap<String, DownloadControl>>> = OnceLock::new();
+static DOWNLOAD_CONTROL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Cancel / pause requests that arrived before the download command finished
+/// registering its control handle (e.g. a very fast click right after start).
+static PENDING_CONTROLS: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
+
+fn download_controls() -> &'static Mutex<HashMap<String, DownloadControl>> {
+    DOWNLOAD_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_controls() -> &'static Mutex<HashMap<String, (bool, bool)>> {
+    PENDING_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct DownloadCtlGuard { key: String, id: u64 }
+
+impl Drop for DownloadCtlGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = download_controls().lock() {
+            if map.get(&self.key).map(|c| c.id) == Some(self.id) { map.remove(&self.key); }
+        }
+    }
+}
+
+struct DownloadCtl {
+    cancel: watch::Receiver<bool>,
+    pause: watch::Receiver<bool>,
+    _guard: DownloadCtlGuard,
+}
+
+impl DownloadCtl {
+    fn register(key: &str) -> Self {
+        // Consume any cancel/pause request that arrived before registration.
+        let (pending_cancel, pending_pause) = pending_controls().lock().ok()
+            .and_then(|mut m| m.remove(key)).unwrap_or((false, false));
+        let (cancel_tx, cancel_rx) = watch::channel(pending_cancel);
+        let (pause_tx, pause_rx) = watch::channel(pending_pause);
+        let id = DOWNLOAD_CONTROL_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = download_controls().lock() {
+            map.insert(key.to_string(), DownloadControl { id, cancel: cancel_tx, pause: pause_tx });
+        }
+        Self { cancel: cancel_rx, pause: pause_rx, _guard: DownloadCtlGuard { key: key.to_string(), id } }
+    }
+}
+
+fn ctl_flag(rx: &watch::Receiver<bool>) -> bool { *rx.borrow() }
+
+async fn wait_flag(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() { return; }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() { return; }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Cancel a queued/running download.  The running command then returns the
+/// "已取消下载" error and the frontend removes the pending partial file.
+#[tauri::command]
+fn cancel_download(task_key: String) -> Value {
+    let mut ok = false;
+    if let Ok(map) = download_controls().lock() {
+        if let Some(c) = map.get(&task_key) {
+            ok = c.cancel.send(true).is_ok() || *c.cancel.borrow();
+        }
+    }
+    if !ok {
+        // The download command may still be starting up: remember the request so
+        // it is applied as soon as the task registers its control handle.
+        if let Ok(mut pend) = pending_controls().lock() {
+            if pend.len() > 500 { pend.clear(); }
+            pend.entry(task_key).or_insert((false, false)).0 = true;
+            ok = true;
+        }
+    }
+    json!({"ok": ok})
+}
+
+/// Pause or resume a running download.  Pausing aborts the current connection
+/// while keeping the `.part` file; resuming continues with an HTTP Range request.
+#[tauri::command]
+fn pause_download(task_key: String, paused: bool) -> Value {
+    let mut ok = false;
+    if let Ok(map) = download_controls().lock() {
+        if let Some(c) = map.get(&task_key) {
+            ok = c.pause.send(paused).is_ok() || *c.pause.borrow() == paused;
+        }
+    }
+    if !ok {
+        if let Ok(mut pend) = pending_controls().lock() {
+            if pend.len() > 500 { pend.clear(); }
+            pend.entry(task_key).or_insert((false, false)).1 = paused;
+            ok = true;
+        }
+    }
+    json!({"ok": ok, "paused": paused})
+}
+
+static ACTIVE_PARTS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+struct PartGuard { path: PathBuf }
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(m) = ACTIVE_PARTS.get() {
+            if let Ok(mut set) = m.lock() { set.remove(&self.path); }
+        }
+    }
+}
+
+/// Reserve a deterministic `.part` path for a song so interrupted downloads can
+/// be resumed by later attempts (including after an app restart).  If the same
+/// song is already being downloaded concurrently, a numbered variant is used.
+fn claim_part_path(dir: &Path, name: &str, ext: &str) -> (PathBuf, PartGuard) {
+    let set = ACTIVE_PARTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    let mut path = dir.join(format!(".musichub-{safe}.{ext}.part"));
+    let mut n = 2;
+    while guard.contains(&path) {
+        path = dir.join(format!(".musichub-{safe}-{n}.{ext}.part"));
+        n += 1;
+    }
+    guard.insert(path.clone());
+    drop(guard);
+    (path.clone(), PartGuard { path })
+}
+
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let v = v.trim();
+    let rest = v.strip_prefix("bytes ").or_else(|| v.strip_prefix("bytes="))?;
+    let (range, total) = rest.split_once('/')?;
+    let (start_s, end_s) = range.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = if total.trim() == "*" { None } else { Some(total.trim().parse::<u64>().ok()?) };
+    Some((start, end, total))
+}
+
+async fn probe_remote_total(client: &reqwest::Client, url: &str, referer: &str) -> Option<u64> {
+    let resp = client.get(url)
+        .header(reqwest::header::REFERER, referer)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send().await.ok()?;
+    if let Some(v) = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((_, _, Some(total))) = parse_content_range(v) { return Some(total); }
+    }
+    if resp.status().is_success() { return resp.content_length(); }
+    None
+}
+
+type DlUrlFuture = Pin<Box<dyn Future<Output = Result<(String, Option<u64>), String>> + Send>>;
+
+async fn dl_refresh_url(refresh: &mut (dyn FnMut() -> DlUrlFuture + Send), cancel: &mut watch::Receiver<bool>) -> Option<(String, Option<u64>)> {
+    let fut = refresh();
+    tokio::select! {
+        biased;
+        _ = wait_flag(cancel) => None,
+        r = tokio::time::timeout(Duration::from_secs(8), fut) => match r {
+            Ok(Ok((u, e))) if !u.trim().is_empty() => Some((u, e)),
+            _ => None,
+        }
+    }
+}
+
+/// Wait out a retry backoff, or return early when paused/cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn dl_retry_pause(
+    cancel: &mut watch::Receiver<bool>,
+    pause: &mut watch::Receiver<bool>,
+    no_progress: &mut u32,
+    max_fail: u32,
+    last_error: &str,
+    received: u64,
+    total: u64,
+    on_event: &mut (dyn FnMut(&DlEvent) + Send),
+) -> Result<(), DlError> {
+    *no_progress = no_progress.saturating_add(1);
+    if *no_progress > max_fail {
+        on_event(&DlEvent::simple("error", received, total, None, Some(last_error)));
+        let keep = if received > 0 { "，已保留断点，稍后可重试续传" } else { "" };
+        return Err(DlError::Fatal(format!("{last_error}（已自动重试 {max_fail} 次仍未成功{keep}）")));
+    }
+    let delay = dl_retry_delay(*no_progress);
+    let attempt_no = *no_progress;
+    let msg = format!("{last_error}；{:.1} 秒后自动重试（第 {} 次）", delay.as_secs_f64(), attempt_no);
+    on_event(&DlEvent {
+        stage: "retry", received, total, percent: dl_pct(received, total), speed: 0.0, eta: None,
+        attempt: attempt_no, delay_ms: Some(delay.as_millis() as u64), message: Some(msg), error: None,
+    });
+    tokio::select! {
+        biased;
+        _ = wait_flag(cancel) => return Err(DlError::Cancelled),
+        _ = wait_flag(pause) => return Ok(()),
+        _ = tokio::time::sleep(delay) => {}
+    }
+    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_download_resilient(
+    client: &reqwest::Client,
+    initial_url: &str,
+    referer: &str,
+    part: &Path,
+    expected_size: Option<u64>,
+    strict_size: bool,
+    reject_non_audio_ct: bool,
+    disk_dir: &Path,
+    cancel: &mut watch::Receiver<bool>,
+    pause: &mut watch::Receiver<bool>,
+    on_event: &mut (dyn FnMut(&DlEvent) + Send),
+    refresh_url: &mut (dyn FnMut() -> DlUrlFuture + Send),
+) -> Result<u64, DlError> {
+    use reqwest::header::{ACCEPT, CONTENT_RANGE, RANGE, REFERER};
+    use reqwest::StatusCode;
+    use std::io::Write as _;
+
+    let idle_timeout = dl_idle_timeout();
+    let max_fail = dl_max_no_progress();
+    let progress_gap = dl_progress_ms();
+    let mut url = initial_url.to_string();
+    let mut expected = expected_size;
+    let mut total: u64 = expected.unwrap_or(0);
+    let mut total_auth = false;
+    let mut received: u64 = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if received > 0 && expected.map(|e| received > e).unwrap_or(false) {
+        let _ = std::fs::remove_file(part);
+        received = 0;
+    }
+    let mut no_progress: u32 = 0;
+    let mut attempt: u32 = 0;
+    let mut restarts: u32 = 0;
+    let mut bad_ct: u32 = 0;
+    let mut last_error = String::new();
+
+    if received > 0 {
+        on_event(&DlEvent::simple("resuming", received, total, Some("检测到未完成的下载，正在续传…"), None));
+    }
+
+    'outer: loop {
+        // ---------- pause / cancel gate ----------
+        if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+        if *pause.borrow() {
+            on_event(&DlEvent::simple("paused", received, total, Some("已暂停下载"), None));
+            while *pause.borrow() {
+                tokio::select! {
+                    _ = wait_flag(cancel) => return Err(DlError::Cancelled),
+                    res = pause.changed() => { if res.is_err() { break; } }
+                }
+            }
+            if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+            on_event(&DlEvent::simple("resumed", received, total, Some("已继续下载"), None));
+        }
+        if total_auth && total > 0 && received >= total {
+            if received == total { return Ok(received); }
+            let _ = std::fs::remove_file(part);
+            received = 0; total_auth = false; total = expected.unwrap_or(0);
+        }
+        attempt = attempt.saturating_add(1);
+        let attempt_base = received;
+
+        // ---------- send request ----------
+        let mut req = client.get(&url)
+            .header(REFERER, referer)
+            .header(ACCEPT, "audio/*,application/octet-stream,*/*;q=0.8");
+        if received > 0 { req = req.header(RANGE, format!("bytes={received}-")); }
+        let send_result = tokio::select! {
+            biased;
+            _ = wait_flag(cancel) => return Err(DlError::Cancelled),
+            _ = wait_flag(pause) => continue 'outer,
+            r = req.send() => r,
+        };
+        let resp = match send_result {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = format!("网络连接失败: {}", netease::error_chain(&e));
+                if no_progress >= 1 && no_progress % 2 == 0 {
+                    if let Some((nu, ne)) = dl_refresh_url(refresh_url, cancel).await {
+                        if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                        url = nu;
+                        if ne.is_some() { expected = ne; }
+                    } else if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                }
+                dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+                continue 'outer;
+            }
+        };
+        let status = resp.status();
+
+        // ---------- 416: stale or complete partial ----------
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && received > 0 {
+            let probe = tokio::select! {
+                biased;
+                _ = wait_flag(cancel) => return Err(DlError::Cancelled),
+                r = probe_remote_total(client, &url, referer) => r,
+            };
+            match probe {
+                Some(t) if t == received => return Ok(received),
+                Some(t) => {
+                    // The remote file is smaller/larger than our partial: start over with the real size.
+                    let _ = std::fs::remove_file(part);
+                    received = 0; total = t; total_auth = true; expected = Some(t);
+                    restarts += 1;
+                    if restarts <= 6 { continue 'outer; }
+                    return Err(DlError::Fatal("下载失败：服务器多次拒绝断点续传".into()));
+                }
+                None => {
+                    // Could not probe the remote size (possibly a transient network error):
+                    // keep the partial file and retry instead of throwing the progress away.
+                    last_error = "断点校验失败（HTTP 416）".into();
+                    dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+                    continue 'outer;
+                }
+            }
+        }
+
+        let mut response_ok = false;
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            let cr = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range);
+            match cr {
+                Some((start, _end, cr_total)) => {
+                    if start != received {
+                        last_error = format!("服务器返回的续传区间异常（起始 {}，期望 {}）", start, received);
+                        if received > 0 {
+                            let _ = std::fs::remove_file(part);
+                            received = 0; total_auth = false; total = expected.unwrap_or(0);
+                            restarts += 1;
+                            if restarts <= 8 { continue 'outer; }
+                            return Err(DlError::Fatal("下载失败：服务器返回的续传区间异常".into()));
+                        }
+                    } else {
+                        if let Some(t) = cr_total {
+                            if total_auth && total > 0 && total != t && received > 0 {
+                                // Remote file changed (for example the refreshed link switched quality): start over.
+                                let _ = std::fs::remove_file(part);
+                                received = 0; total_auth = false; total = t;
+                                restarts += 1;
+                                if restarts <= 8 { continue 'outer; }
+                                return Err(DlError::Fatal("下载失败：文件内容发生变化".into()));
+                            }
+                            total = t; total_auth = true;
+                            if expected.is_none() { expected = Some(t); }
+                        } else if let Some(len) = resp.content_length() {
+                            total = received.saturating_add(len); total_auth = true;
+                        } else {
+                            total = expected.unwrap_or(0); total_auth = false;
+                        }
+                        response_ok = true;
+                    }
+                }
+                None => {
+                    if received == 0 {
+                        if let Some(len) = resp.content_length() { total = len; total_auth = true; }
+                        response_ok = true;
+                    } else {
+                        // Partial response without Content-Range cannot be trusted: restart from zero.
+                        let _ = std::fs::remove_file(part);
+                        received = 0; total_auth = false; total = expected.unwrap_or(0);
+                        restarts += 1;
+                        if restarts <= 8 { continue 'outer; }
+                        return Err(DlError::Fatal("下载失败：服务器返回了无法识别的续传响应".into()));
+                    }
+                }
+            }
+        } else if status.is_success() {
+            // 200 OK: the full file from byte 0.  If we had a partial, start over cleanly.
+            let cl = resp.content_length();
+            if let (Some(exp), Some(got)) = (expected, cl) {
+                if strict_size && exp != got {
+                    return Err(DlError::Fatal(format!("音频文件大小与歌曲信息不一致（期望 {} 字节，实际 {} 字节）", exp, got)));
+                }
+            }
+            if received > 0 {
+                let _ = std::fs::remove_file(part);
+                received = 0;
+                if let Some((nu, ne)) = dl_refresh_url(refresh_url, cancel).await {
+                    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                    url = nu;
+                    if ne.is_some() { expected = ne; }
+                }
+                on_event(&DlEvent::simple("resuming", 0, cl.or(expected).unwrap_or(0), Some("服务器不支持断点续传，正在重新下载…"), None));
+                restarts += 1;
+                if restarts <= 8 { continue 'outer; }
+                // Too many restarts: fall through and accept the full body once.
+            }
+            if let Some(len) = cl { total = len; total_auth = true; }
+            else { total = expected.unwrap_or(0); total_auth = false; }
+            response_ok = true;
+        } else if status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408 {
+            last_error = format!("下载服务器暂时不可用（HTTP {}）", status.as_u16());
+            if received == 0 { total = expected.unwrap_or(0); }
+            if no_progress >= 2 && no_progress % 3 == 0 {
+                if let Some((nu, ne)) = dl_refresh_url(refresh_url, cancel).await {
+                    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                    let changed = nu != url;
+                    url = nu;
+                    if ne.is_some() { expected = ne; }
+                    // A fresh link is worth trying right away without spending another retry.
+                    if changed { restarts += 1; if restarts <= 12 { continue 'outer; } }
+                } else if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+            }
+            dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+            continue 'outer;
+        } else {
+            // 4xx (or unfollowed 3xx): most likely an expired / unauthorized CDN link.
+            last_error = format!("下载链接已失效或无法访问（HTTP {}）", status.as_u16());
+            match dl_refresh_url(refresh_url, cancel).await {
+                Some((nu, ne)) => {
+                    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                    url = nu;
+                    if ne.is_some() { expected = ne; }
+                    // The fresh link points at the same logical file; keep the partial
+                    // (a changed file is detected via Content-Range on the next response).
+                    restarts += 1;
+                    if restarts <= 12 { continue 'outer; }
+                }
+                None => {
+                    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                    last_error = format!("{last_error}（刷新下载链接失败）");
+                }
+            }
+            dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+            continue 'outer;
+        }
+
+        if !response_ok {
+            dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+            continue 'outer;
+        }
+
+        if strict_size {
+            if let (Some(exp), true) = (expected, total_auth) {
+                if total > 0 && total != exp {
+                    return Err(DlError::Fatal(format!("音频文件大小与歌曲信息不一致（期望 {} 字节，实际 {} 字节）", exp, total)));
+                }
+            }
+        }
+
+        // ---------- content type sanity check (QQ CDN may answer with HTML/JSON errors) ----------
+        if reject_non_audio_ct {
+            if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                let ct_l = ct.to_ascii_lowercase();
+                if ct_l.starts_with("text/") || ct_l.contains("json") || ct_l.contains("html") {
+                    bad_ct += 1;
+                    last_error = format!("下载失败：链接返回非音频内容（{ct}）");
+                    match dl_refresh_url(refresh_url, cancel).await {
+                        Some((nu, ne)) => {
+                            if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                            if nu != url {
+                                url = nu;
+                                if ne.is_some() { expected = ne; }
+                                bad_ct = 0;
+                                restarts += 1;
+                                if restarts <= 12 { continue 'outer; }
+                            }
+                        }
+                        None => { if ctl_flag(cancel) { return Err(DlError::Cancelled); } }
+                    }
+                    if bad_ct > 2 { return Err(DlError::Fatal(last_error)); }
+                    dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+                    continue 'outer;
+                }
+            }
+        }
+
+        // ---------- disk space check ----------
+        let remaining = if total > received { total - received } else { 0 };
+        if let Err(e) = check_disk_space(disk_dir, remaining) {
+            on_event(&DlEvent::simple("error", received, total, None, Some(&e)));
+            let _ = std::fs::remove_file(part);
+            return Err(DlError::Fatal(e));
+        }
+
+        // ---------- stream body to the .part file ----------
+        if received == 0 && part.exists() { let _ = std::fs::remove_file(part); }
+        let end: StreamEnd = {
+            let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(part) {
+                Ok(f) => f,
+                Err(e) => return Err(DlError::Fatal(format!("无法创建临时文件: {e}"))),
+            };
+            let mut stream = resp.bytes_stream();
+            let mut end = StreamEnd::Interrupted("下载中断".into());
+            let mut next_disk_check = received.saturating_add(1024 * 1024);
+            let mut last_emit = std::time::Instant::now();
+            let mut win_start = last_emit;
+            let mut win_bytes = received;
+            let mut smooth_speed = 0f64;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = wait_flag(cancel) => { return Err(DlError::Cancelled); }
+                    _ = wait_flag(pause) => { end = StreamEnd::Paused; break; }
+                    r = tokio::time::timeout(idle_timeout, stream.next()) => r,
+                };
+                match next {
+                    Err(_) => {
+                        end = StreamEnd::Interrupted(format!("网络长时间无响应（超过 {} 秒）", idle_timeout.as_secs()));
+                        break;
+                    }
+                    Ok(None) => {
+                        if total_auth && total > 0 {
+                            if received < total {
+                                end = StreamEnd::Interrupted(format!("连接提前中断（已下载 {} / {}）", fmt_size(received), fmt_size(total)));
+                            } else {
+                                end = StreamEnd::Complete;
+                            }
+                        } else if received == 0 {
+                            end = StreamEnd::Fatal("下载失败：未收到音频数据".into());
+                        } else if total > 0 && received != total {
+                            end = StreamEnd::Fatal(format!("下载不完整：期望 {} 字节，实际 {} 字节", total, received));
+                        } else {
+                            if total == 0 { total = received; }
+                            end = StreamEnd::Complete;
+                        }
+                        break;
+                    }
+                    Ok(Some(Err(e))) => {
+                        end = StreamEnd::Interrupted(format!("下载中断: {}", netease::error_chain(&e)));
+                        break;
+                    }
+                    Ok(Some(Ok(mut bytes))) => {
+                        if bytes.is_empty() { continue; }
+                        if total_auth && total > 0 && received + bytes.len() as u64 > total {
+                            let take = (total - received) as usize;
+                            bytes.truncate(take);
+                            if bytes.is_empty() { end = StreamEnd::Complete; break; }
+                        }
+                        if let Err(e) = file.write_all(&bytes) {
+                            return Err(DlError::Fatal(format!("写入失败（可能磁盘空间不足）: {e}")));
+                        }
+                        received += bytes.len() as u64;
+                        if received >= next_disk_check {
+                            next_disk_check = received.saturating_add(1024 * 1024);
+                            let remain = if total_auth && total > received { total - received } else { 0 };
+                            if let Err(e) = check_disk_space(disk_dir, remain) {
+                                on_event(&DlEvent::simple("error", received, total, None, Some(&e)));
+                                return Err(DlError::Fatal(e));
+                            }
+                        }
+                        let done_now = total_auth && total > 0 && received >= total;
+                        let now = std::time::Instant::now();
+                        if done_now || now.duration_since(last_emit).as_millis() as u64 >= progress_gap {
+                            let win = now.duration_since(win_start).as_secs_f64().max(0.001);
+                            let inst = (received - win_bytes) as f64 / win;
+                            smooth_speed = if smooth_speed <= 0.0 { inst } else { smooth_speed * 0.55 + inst * 0.45 };
+                            win_start = now;
+                            win_bytes = received;
+                            last_emit = now;
+                            let eta = if total_auth && total > received && smooth_speed > 1.0 {
+                                Some(((total - received) as f64 / smooth_speed).ceil() as u64)
+                            } else { None };
+                            on_event(&DlEvent {
+                                stage: "downloading", received, total, percent: dl_pct(received, total),
+                                speed: smooth_speed, eta, attempt, delay_ms: None, message: None, error: None,
+                            });
+                        }
+                        if done_now { end = StreamEnd::Complete; break; }
+                    }
+                }
+            }
+            end
+        };
+        // `file`/`stream` are dropped here.
+        match end {
+            StreamEnd::Complete => return Ok(received),
+            StreamEnd::Fatal(msg) => {
+                let _ = std::fs::remove_file(part);
+                on_event(&DlEvent::simple("error", received, total, None, Some(&msg)));
+                return Err(DlError::Fatal(msg));
+            }
+            StreamEnd::Paused => continue 'outer,
+            StreamEnd::Interrupted(msg) => {
+                last_error = msg;
+                if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                if received > attempt_base {
+                    // Real bytes arrived before the interruption: reset the no-progress
+                    // budget and resume quickly from the new offset.
+                    no_progress = 0;
+                    let pre = if total_auth && total > 0 {
+                        format!("连接中断，正在续传（{} / {}）…", fmt_size(received), fmt_size(total))
+                    } else {
+                        format!("连接中断，正在续传（已下载 {}）…", fmt_size(received))
+                    };
+                    on_event(&DlEvent::simple("resuming", received, total, Some(&pre), None));
+                    tokio::select! {
+                        biased;
+                        _ = wait_flag(cancel) => return Err(DlError::Cancelled),
+                        _ = wait_flag(pause) => continue 'outer,
+                        _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                    }
+                    if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                    continue 'outer;
+                }
+                // No new bytes: refresh the link occasionally (CDN URLs expire), then back off.
+                if no_progress % 2 == 0 {
+                    if let Some((nu, ne)) = dl_refresh_url(refresh_url, cancel).await {
+                        if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                        url = nu;
+                        if ne.is_some() { expected = ne; }
+                    } else if ctl_flag(cancel) { return Err(DlError::Cancelled); }
+                }
+                dl_retry_pause(cancel, pause, &mut no_progress, max_fail, &last_error, received, total, on_event).await?;
+                continue 'outer;
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn download_song(
     app: AppHandle,
     state: State<'_, AppState>,
     song_id: i64,
+    task_key: Option<String>,
+    number: Option<u32>,
 ) -> Result<Value, String> {
     let _guard = DownloadGuard::acquire(&app);
     let mut settings = load_settings();
@@ -2103,6 +2875,11 @@ async fn download_song(
     let write_metadata = settings.netease_metadata;
     let want_sidecar = settings.netease_lyrics;
     let want_embed = settings.netease_embed_lyrics;
+    let auto_number = settings.auto_number;
+    // Register the cancel/pause control before any network work so a task can be
+    // cancelled or paused even while its metadata and download link are resolving.
+    let reg_key = task_key.clone().unwrap_or_else(|| format!("ne:{song_id}"));
+    let mut ctl = DownloadCtl::register(&reg_key);
     let cookie = cookie_of(&state);
     let raw = netease::raw_song_detail(&state.client, song_id, &cookie).await?;
     let url_info = netease::song_url_with_fallback(&state.client, song_id, &requested_quality, &cookie).await?;
@@ -2129,72 +2906,61 @@ async fn download_song(
     }
     let track = raw["no"].as_u64().map(|v| v as u32).filter(|v| *v > 0);
 
-    let base = format_song_name(&settings.netease_naming, title, &artist);
+    // Batch auto-numbering: "000 <title>", "001 <title>"… in list order.
+    let base = if auto_number && number.is_some() {
+        format!("{:03} {}", number.unwrap_or(0), title)
+    } else {
+        format_song_name(&settings.netease_naming, title, &artist)
+    };
     let (dir, dir_warning) = resolve_download_dir(&mut settings, false);
     let dir_fallback = dir_warning.is_some();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
-    let part = unique_part_path(&dir, ext);
+    let (part, _part_guard) = claim_part_path(&dir, &format!("ne-{song_id}"), ext);
 
-    let resp = netease::send_retry(state.client.get(&url).header("User-Agent", "Mozilla/5.0").header("Referer", "https://music.163.com/"), "下载请求失败").await?;
-    if !resp.status().is_success() {
-        return Err(format!("下载失败: HTTP {}", resp.status()));
-    }
+    let task_key_ref = task_key.as_deref();
+    let mut on_event = |ev: &DlEvent| {
+        let mut obj = serde_json::Map::new();
+        if let Some(k) = task_key_ref { obj.insert("task_key".into(), json!(k)); }
+        obj.insert("song_id".into(), json!(song_id));
+        obj.insert("title".into(), json!(title));
+        obj.insert("stage".into(), json!(ev.stage));
+        obj.insert("received".into(), json!(ev.received));
+        obj.insert("total".into(), json!(ev.total));
+        obj.insert("percent".into(), json!(ev.percent));
+        obj.insert("speed".into(), json!(ev.speed));
+        obj.insert("eta".into(), ev.eta.map(|v| json!(v)).unwrap_or(Value::Null));
+        obj.insert("attempt".into(), json!(ev.attempt));
+        if let Some(d) = ev.delay_ms { obj.insert("delay_ms".into(), json!(d)); }
+        if let Some(m) = &ev.message { obj.insert("message".into(), json!(m)); }
+        if let Some(e) = &ev.error { obj.insert("error".into(), json!(e)); }
+        let _ = app.emit("download-progress", Value::Object(obj));
+    };
+    let refresh_client = state.client.clone();
+    let refresh_cookie = cookie.clone();
+    let refresh_quality = requested_quality.clone();
+    let mut refresh = move || -> DlUrlFuture {
+        let c = refresh_client.clone();
+        let ck = refresh_cookie.clone();
+        let q = refresh_quality.clone();
+        Box::pin(async move {
+            let info = tokio::time::timeout(
+                Duration::from_secs(10),
+                netease::song_url_with_fallback(&c, song_id, &q, &ck),
+            ).await.map_err(|_| "刷新下载链接超时".to_string())??;
+            let u = info["url"].as_str().unwrap_or("").to_string();
+            if u.is_empty() { return Err("无可用播放链接".to_string()); }
+            Ok((u, info["size"].as_u64().filter(|v| *v > 0)))
+        })
+    };
     let api_size = url_info["size"].as_u64().filter(|v| *v > 0);
-    let http_size = resp.content_length().filter(|v| *v > 0);
-    let total = http_size.or(api_size).unwrap_or(0);
-    let expected_size = http_size.or(api_size);
-    if let Err(e) = check_disk_space(&dir, total) {
-        let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "error": e}));
-        return Err(e);
-    }
-    use std::io::Write;
-    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut stream = resp.bytes_stream();
-    let mut received: u64 = 0;
-    let mut next_disk_check: u64 = 1024 * 1024;
-    let mut last_emit = std::time::Instant::now();
-    let mut last_emitted: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => { drop(file); let _ = std::fs::remove_file(&part); return Err(format!("下载中断: {e}")); }
-        };
-        if let Err(e) = file.write_all(&bytes) {
-            drop(file); let _ = std::fs::remove_file(&part);
-            return Err(format!("写入失败（可能磁盘空间不足）: {e}"));
-        }
-        received += bytes.len() as u64;
-        if received >= next_disk_check {
-            next_disk_check = received + 1024 * 1024;
-            let remaining = total.saturating_sub(received);
-            if let Err(e) = check_disk_space(&dir, remaining) {
-                drop(file);
-                let _ = std::fs::remove_file(&part);
-                let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "error": e}));
-                return Err(e);
-            }
-        }
-        let pct = if total > 0 { (received as f64 / total as f64 * 100.0) as u32 } else { 0 };
-        if received >= total || last_emit.elapsed().as_millis() >= 100 {
-            last_emit = std::time::Instant::now();
-            last_emitted = received;
-            let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "received": received, "total": total, "percent": pct}));
-        }
-    }
-    if last_emitted != received {
-        let _ = app.emit("download-progress", json!({"song_id": song_id, "title": title, "received": received, "total": total, "percent": if total > 0 { 100 } else { 0 }}));
-    }
-    drop(file);
-    if received == 0 {
-        let _ = std::fs::remove_file(&part);
-        return Err("下载失败：未收到音频数据".into());
-    }
-    if let Some(exp) = expected_size {
-        if received != exp {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
-        }
-    }
+    let received = match stream_download_resilient(
+        media_client(), &url, "https://music.163.com/", &part, api_size, false, false, &dir,
+        &mut ctl.cancel, &mut ctl.pause, &mut on_event, &mut refresh,
+    ).await {
+        Ok(n) => n,
+        Err(DlError::Cancelled) => { let _ = std::fs::remove_file(&part); return Err("已取消下载".to_string()); }
+        Err(DlError::Fatal(msg)) => return Err(msg),
+    };
     let path = finalize_download(&part, &dir, &base, ext)?;
     if lofty_supported_ext(ext) {
         if let Err(e) = tagger::validate_audio(&path) {
@@ -2450,6 +3216,30 @@ async fn qq_search(state: State<'_, AppState>, keyword: String, limit: Option<us
 }
 
 #[tauri::command]
+async fn qq_search_albums(state: State<'_, AppState>, keyword: String, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    let cred = qq_of(&state)?;
+    qqmusic::search_albums(&state.client, &cred, &keyword, limit.unwrap_or(30).min(60)).await
+}
+
+#[tauri::command]
+async fn qq_search_artists(state: State<'_, AppState>, keyword: String, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    let cred = qq_of(&state)?;
+    qqmusic::search_artists(&state.client, &cred, &keyword, limit.unwrap_or(30).min(60)).await
+}
+
+#[tauri::command]
+async fn qq_album_detail(state: State<'_, AppState>, mid: String) -> Result<Value, String> {
+    let cred = qq_of(&state)?;
+    qqmusic::album_detail(&state.client, &cred, &mid).await
+}
+
+#[tauri::command]
+async fn qq_artist_detail(state: State<'_, AppState>, mid: String) -> Result<Value, String> {
+    let cred = qq_of(&state)?;
+    qqmusic::artist_detail(&state.client, &cred, &mid).await
+}
+
+#[tauri::command]
 async fn qq_daily(state: State<'_, AppState>) -> Result<Value, String> {
     let cred = qq_of(&state)?;
     qqmusic::daily_songs(&state.client, &cred).await
@@ -2485,7 +3275,9 @@ async fn qq_playlist_tracks(state: State<'_, AppState>, id: i64) -> Result<Vec<V
 async fn qq_resolve(state: State<'_, AppState>, input: String) -> Result<Value, String> {
     let cred = qq_of(&state)?;
     let t = input.trim();
-    let re_mid = Regex::new(r"songmid=([A-Za-z0-9]+)").unwrap();
+    // Accept both query-style links (songmid=..., songid=...) and the share-style
+    // path `https://y.qq.com/n/ryqq/songDetail/<mid>`.
+    let re_mid = Regex::new(r"(?:songmid=|/songDetail/)([A-Za-z0-9]+)").unwrap();
     let re_id = Regex::new(r"songid=(\d+)").unwrap();
     let detail = if let Some(c) = re_mid.captures(t) {
         qqmusic::detail(&state.client, &cred, &c[1]).await?
@@ -2509,6 +3301,8 @@ async fn qq_download(
     app: AppHandle,
     state: State<'_, AppState>,
     mid: String,
+    task_key: Option<String>,
+    number: Option<u32>,
 ) -> Result<Value, String> {
     let _guard = DownloadGuard::acquire(&app);
     let mut settings = load_settings();
@@ -2516,6 +3310,11 @@ async fn qq_download(
     let write_metadata = settings.qq_metadata;
     let want_sidecar = settings.qq_lyrics;
     let want_embed = settings.qq_embed_lyrics;
+    let auto_number = settings.auto_number;
+    // Register the cancel/pause control before any network work so a task can be
+    // cancelled or paused even while its metadata and download link are resolving.
+    let reg_key = task_key.clone().unwrap_or_else(|| format!("qq:{mid}"));
+    let mut ctl = DownloadCtl::register(&reg_key);
     let cred = qq_of(&state)?;
     let raw = qqmusic::detail(&state.client, &cred, &mid).await?;
     let media_mid = raw["file"]["media_mid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&mid).to_string();
@@ -2531,79 +3330,67 @@ async fn qq_download(
     let album = raw["album"]["name"].as_str().filter(|s| !s.is_empty())
         .or_else(|| raw["album"]["title"].as_str()).unwrap_or("");
     let expected_size = qqmusic::expected_size(&raw, &actual_quality);
-    let base = format_song_name(&settings.qq_naming, title, &artist);
+    let base = if auto_number && number.is_some() {
+        format!("{:03} {}", number.unwrap_or(0), title)
+    } else {
+        format_song_name(&settings.qq_naming, title, &artist)
+    };
     let (dir, dir_warning) = resolve_download_dir(&mut settings, true);
     let dir_fallback = dir_warning.is_some();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
-    let part = unique_part_path(&dir, ext);
-    let resp = netease::send_retry(state.client.get(&url).header("User-Agent", "Mozilla/5.0").header("Referer", "https://y.qq.com/"), "下载请求失败").await?;
-    if !resp.status().is_success() { return Err(format!("下载失败: HTTP {}", resp.status())); }
-    if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
-        let ct_l = ct.to_ascii_lowercase();
-        if ct_l.starts_with("text/") || ct_l.contains("json") || ct_l.contains("html") {
-            return Err(format!("下载失败：链接返回非音频内容（{ct}）"));
-        }
-    }
-    let http_size = resp.content_length().filter(|v| *v > 0);
-    if let (Some(exp), Some(got)) = (expected_size, http_size) {
-        if exp != got {
-            return Err(format!("音频文件大小与歌曲信息不一致（期望 {} 字节，实际 {} 字节）", exp, got));
-        }
-    }
-    let total = http_size.or(expected_size).unwrap_or(0);
-    if let Err(e) = check_disk_space(&dir, total) {
-        let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "error": e}));
-        return Err(e);
-    }
-    use std::io::Write;
-    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut stream = resp.bytes_stream();
-    let mut received: u64 = 0;
-    let mut next_disk_check: u64 = 1024 * 1024;
-    let mut last_emit = std::time::Instant::now();
-    let mut last_emitted: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => { drop(file); let _ = std::fs::remove_file(&part); return Err(format!("下载中断: {e}")); }
-        };
-        if let Err(e) = file.write_all(&bytes) {
-            drop(file); let _ = std::fs::remove_file(&part);
-            return Err(format!("写入失败（可能磁盘空间不足）: {e}"));
-        }
-        received += bytes.len() as u64;
-        if received >= next_disk_check {
-            next_disk_check = received + 1024 * 1024;
-            let remaining = total.saturating_sub(received);
-            if let Err(e) = check_disk_space(&dir, remaining) {
-                drop(file);
-                let _ = std::fs::remove_file(&part);
-                let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "error": e}));
-                return Err(e);
-            }
-        }
-        let pct = if total > 0 { (received as f64 / total as f64 * 100.0) as u32 } else { 0 };
-        if received >= total || last_emit.elapsed().as_millis() >= 100 {
-            last_emit = std::time::Instant::now();
-            last_emitted = received;
-            let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "received": received, "total": total, "percent": pct}));
-        }
-    }
-    if last_emitted != received {
-        let _ = app.emit("download-progress", json!({"mid": mid, "title": title, "received": received, "total": total, "percent": if total > 0 { 100 } else { 0 }}));
-    }
-    drop(file);
-    if received == 0 {
-        let _ = std::fs::remove_file(&part);
-        return Err("下载失败：未收到音频数据".into());
-    }
-    let expected_total = expected_size.or(http_size);
-    if let Some(exp) = expected_total {
-        if received != exp {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("下载不完整：期望 {} 字节，实际 {} 字节", exp, received));
-        }
-    }
+    let (part, _part_guard) = claim_part_path(&dir, &format!("qq-{mid}"), ext);
+
+    let task_key_ref = task_key.as_deref();
+    let mid_for_evt: &str = &mid;
+    let mut on_event = |ev: &DlEvent| {
+        let mut obj = serde_json::Map::new();
+        if let Some(k) = task_key_ref { obj.insert("task_key".into(), json!(k)); }
+        obj.insert("mid".into(), json!(mid_for_evt));
+        obj.insert("title".into(), json!(title));
+        obj.insert("stage".into(), json!(ev.stage));
+        obj.insert("received".into(), json!(ev.received));
+        obj.insert("total".into(), json!(ev.total));
+        obj.insert("percent".into(), json!(ev.percent));
+        obj.insert("speed".into(), json!(ev.speed));
+        obj.insert("eta".into(), ev.eta.map(|v| json!(v)).unwrap_or(Value::Null));
+        obj.insert("attempt".into(), json!(ev.attempt));
+        if let Some(d) = ev.delay_ms { obj.insert("delay_ms".into(), json!(d)); }
+        if let Some(m) = &ev.message { obj.insert("message".into(), json!(m)); }
+        if let Some(e) = &ev.error { obj.insert("error".into(), json!(e)); }
+        let _ = app.emit("download-progress", Value::Object(obj));
+    };
+    let refresh_client = state.client.clone();
+    let refresh_cred = cred.clone();
+    let refresh_mid = mid.clone();
+    let refresh_mm = media_mid.clone();
+    let refresh_quality = requested_quality.clone();
+    let refresh_raw = raw.clone();
+    let mut refresh = move || -> DlUrlFuture {
+        let c = refresh_client.clone();
+        let cr = refresh_cred.clone();
+        let m = refresh_mid.clone();
+        let mm = refresh_mm.clone();
+        let q = refresh_quality.clone();
+        let raw_c = refresh_raw.clone();
+        Box::pin(async move {
+            let info = tokio::time::timeout(
+                Duration::from_secs(10),
+                qqmusic::song_url_info_verified(&c, &cr, &m, &mm, &q, false),
+            ).await.map_err(|_| "刷新下载链接超时".to_string())??;
+            let u = info["url"].as_str().unwrap_or("").to_string();
+            if u.is_empty() { return Err("无可用直链".to_string()); }
+            let quality = info["quality"].as_str().unwrap_or(&q).to_string();
+            Ok((u, qqmusic::expected_size(&raw_c, &quality)))
+        })
+    };
+    let received = match stream_download_resilient(
+        media_client(), &url, "https://y.qq.com/", &part, expected_size, true, true, &dir,
+        &mut ctl.cancel, &mut ctl.pause, &mut on_event, &mut refresh,
+    ).await {
+        Ok(n) => n,
+        Err(DlError::Cancelled) => { let _ = std::fs::remove_file(&part); return Err("已取消下载".to_string()); }
+        Err(DlError::Fatal(msg)) => return Err(msg),
+    };
     let path = finalize_download(&part, &dir, &base, ext)?;
     if lofty_supported_ext(ext) {
         if let Err(e) = tagger::validate_audio(&path) {
@@ -2685,6 +3472,12 @@ async fn qq_download(
     }))
 }
 
+fn ascii_preview(v: &Value, max: usize) -> String {
+    let s = v.to_string();
+    let escaped: String = s.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    escaped.chars().take(max).collect()
+}
+
 fn selftest() {
     if let Ok(p) = std::env::var("MUSIC_HUB_TAGTEST") {
         let cover = std::env::var("MUSIC_HUB_TAGCOVER").ok().and_then(|c| std::fs::read(c).ok());
@@ -2729,6 +3522,30 @@ fn selftest() {
         match netease::daily_songs(&client, &cookie).await {
             Ok(v) => println!("daily: {}", v.len()),
             Err(e) => println!("daily: ERR {e}"),
+        }
+        match netease::search_albums(&client, "周杰伦", 5, &cookie).await {
+            Ok(v) => println!("ne_search_albums: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["id"], &x["artist"], x["year"].as_i64(), x["song_count"].as_i64(), !x["pic"].as_str().unwrap_or("").is_empty()))),
+            Err(e) => println!("ne_search_albums: ERR {e}"),
+        }
+        match netease::search_artists(&client, "周杰伦", 5, &cookie).await {
+            Ok(v) => println!("ne_search_artists: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["id"], &x["alias"], x["song_count"].as_i64(), x["album_count"].as_i64()))),
+            Err(e) => println!("ne_search_artists: ERR {e}"),
+        }
+        if let Ok(v) = netease::search_albums(&client, "周杰伦", 1, &cookie).await {
+            if let Some(id) = v.first().and_then(|x| x["id"].as_i64()) {
+                match netease::album_detail(&client, id, &cookie).await {
+                    Ok(d) => println!("ne_album_detail({id}): name={:?} artist={:?} songs={} first={:?}", d["name"], d["artist"], d["song_count"], d["songs"].as_array().and_then(|a| a.first()).map(|s| (&s["name"], &s["id"], &s["artist"]))),
+                    Err(e) => println!("ne_album_detail({id}): ERR {e}"),
+                }
+            }
+        }
+        if let Ok(v) = netease::search_artists(&client, "周杰伦", 1, &cookie).await {
+            if let Some(id) = v.first().and_then(|x| x["id"].as_i64()) {
+                match netease::artist_detail(&client, id, &cookie).await {
+                    Ok(d) => println!("ne_artist_detail({id}): songs={} first={:?}", d["song_count"], d["songs"].as_array().and_then(|a| a.first()).map(|s| (&s["name"], &s["id"], &s["artist"]))),
+                    Err(e) => println!("ne_artist_detail({id}): ERR {e}"),
+                }
+            }
         }
         match netease::song_url(&client, 1345508968, "jyeffect", &cookie).await {
             Ok(v) => println!("song_url: OK type={} level={} sr={}", v["type"], v["level"], v["sr"]),
@@ -2812,6 +3629,39 @@ fn selftest() {
                         }
                     }
                     Err(e) => println!("qq_search: ERR {e}"),
+                }
+                for (st, label) in [(1i64, "artists"), (2i64, "albums")] {
+                    let sid: u64 = rand::Rng::gen_range(&mut rand::thread_rng(), 100000000000u64..999999999999u64);
+                    match qqmusic::call(&client, &cred, "music.search.SearchCgiService", "DoSearchForQQMusicMobile", json!({
+                        "searchid": sid.to_string(), "query": "周杰伦", "search_type": st, "num_per_page": 5, "page_num": 1, "highlight": true, "grp": true
+                    })).await {
+                        Ok(d) => {
+                            let body = &d["body"];
+                            let mut counts: Vec<String> = Vec::new();
+                            for (k, v) in body.as_object().map(|o| o.iter().collect::<Vec<_>>()).unwrap_or_default() {
+                                if let Some(arr) = v.as_array() { if !arr.is_empty() { counts.push(format!("{k}={} {}", arr.len(), ascii_preview(&arr[0], if st == 2 { 3200 } else { 900 }))); } }
+                                else if let Some(arr) = v.get("list").and_then(|x| x.as_array()) { if !arr.is_empty() { counts.push(format!("{k}.list={} {}", arr.len(), ascii_preview(&arr[0], if st == 2 { 3200 } else { 900 }))); } }
+                            }
+                            println!("qq_search_raw({label}) keys={:?}", counts);
+                        }
+                        Err(e) => println!("qq_search_raw({label}): ERR {e}"),
+                    }
+                }
+                match qqmusic::search_albums(&client, &cred, "周杰伦", 5).await {
+                    Ok(v) => println!("qq_search_albums: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["mid"], &x["artist"], &x["pic"]))),
+                    Err(e) => println!("qq_search_albums: ERR {e}"),
+                }
+                match qqmusic::search_artists(&client, &cred, "周杰伦", 5).await {
+                    Ok(v) => println!("qq_search_artists: {} first={:?}", v.len(), v.first().map(|x| (&x["name"], &x["mid"], &x["pic"]))),
+                    Err(e) => println!("qq_search_artists: ERR {e}"),
+                }
+                match qqmusic::album_detail(&client, &cred, "003RMaRI1iFoYd").await {
+                    Ok(v) => println!("qq_album_detail: name={:?} artist={:?} year={} songs={} first={:?}", v["name"], v["artist"], v["year"], v["song_count"], v["songs"].as_array().and_then(|a| a.first()).map(|s| (&s["name"], &s["mid"], &s["artist"]))),
+                    Err(e) => println!("qq_album_detail: ERR {e}"),
+                }
+                match qqmusic::artist_detail(&client, &cred, "0025NhlN2yWrP4").await {
+                    Ok(v) => println!("qq_artist_detail: songs={} first={:?}", v["song_count"], v["songs"].as_array().and_then(|a| a.first()).map(|s| (&s["name"], &s["mid"], &s["artist"]))),
+                    Err(e) => println!("qq_artist_detail: ERR {e}"),
                 }
                 #[cfg(debug_assertions)]
                 match qqmusic::search(&client, &cred, "Re：End of a Dream", 2).await {
@@ -3003,6 +3853,18 @@ fn focus_existing_instance() {
     }
 }
 
+/// Tell the user another MusicHub instance is already running and that no new
+/// instance was started.
+fn notify_existing_instance() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST};
+    let text = w!("MusicHub 已经在运行中，不能重复启动新实例。\r\n\r\n已为你切换到正在运行的 MusicHub 窗口。");
+    let caption = w!("MusicHub");
+    unsafe {
+        MessageBoxW(None, text, caption, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+}
+
 fn main() {
     if std::env::var("MUSIC_HUB_SELFTEST").ok().as_deref() == Some("1") {
         selftest();
@@ -3010,6 +3872,7 @@ fn main() {
     }
     if !acquire_single_instance() {
         focus_existing_instance();
+        notify_existing_instance();
         return;
     }
     configure_webview_gpu();
@@ -3086,11 +3949,446 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             session_status, start_login, poll_login, logout,
             get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song,
-            download_song, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
-            begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version,
+            search_albums, search_artists, album_detail, artist_detail,
+            download_song, cancel_download, pause_download, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
+            begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version, pick_folder,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
+            qq_search_albums, qq_search_artists, qq_album_detail, qq_artist_detail,
             qq_login_start, qq_login_poll, export_cookie_bundle, import_cookie_bundle
         ])
         .run(tauri::generate_context!())
         .expect("error while running MusicHub");
+}
+
+#[cfg(test)]
+mod dl_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_content(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| ((i as u32 * 31 + seed as u32 * 17 + (i as u32 >> 8)) & 0xff) as u8).collect()
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<(String, Option<u64>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 { break; }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        }
+        if buf.is_empty() { return None; }
+        let text = String::from_utf8_lossy(&buf);
+        let first = text.lines().next().unwrap_or("");
+        let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let mut range_start = None;
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("range: bytes=") {
+                range_start = rest.split('-').next().unwrap_or("").trim().parse::<u64>().ok();
+            }
+        }
+        Some((path, range_start))
+    }
+
+    fn spawn_server<F>(handler: F) -> String
+    where
+        F: Fn(&str, Option<u64>, usize, &mut TcpStream) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            let mut count = 0usize;
+            for stream in listener.incoming() {
+                let mut stream = match stream { Ok(s) => s, Err(_) => break };
+                let Some((path, range)) = read_request(&mut stream) else { continue };
+                count += 1;
+                let h = handler.clone();
+                std::thread::spawn(move || h(&path, range, count, &mut stream));
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    /// Serve `content` with HTTP Range support.  `cut_at` cuts the body short
+    /// (simulating a dropped connection); `ignore_range` makes the server reply
+    /// 200 with the whole body even when a Range header was sent.
+    fn serve_content(stream: &mut TcpStream, content: &[u8], range: Option<u64>, ignore_range: bool, cut_at: Option<usize>, delay_ms: u64) {
+        let total = content.len() as u64;
+        let start = if ignore_range { 0 } else { range.unwrap_or(0) };
+        if start >= total {
+            let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.flush();
+            return;
+        }
+        let body = &content[start as usize..];
+        if range.is_some() && !ignore_range && start > 0 {
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                start, total - 1, total, body.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() { return; }
+        } else {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() { return; }
+        }
+        let _ = stream.flush();
+        let end = cut_at.map(|c| c.min(body.len())).unwrap_or(body.len());
+        for chunk in body[..end].chunks(16 * 1024) {
+            if stream.write_all(chunk).is_err() { return; }
+            let _ = stream.flush();
+            if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+        }
+    }
+
+    fn serve_status(stream: &mut TcpStream, status: &str) {
+        let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn test_client(read_timeout_ms: u64) -> reqwest::Client {
+        reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(read_timeout_ms))
+            .connect_timeout(Duration::from_secs(5))
+            .http1_only()
+            .build()
+            .unwrap()
+    }
+
+    fn setup_env() {
+        std::env::set_var("MUSIC_HUB_DL_IDLE_SECS", "1");
+        std::env::set_var("MUSIC_HUB_DL_BACKOFF_MS", "10");
+        std::env::set_var("MUSIC_HUB_DL_RETRIES", "3");
+        std::env::set_var("MUSIC_HUB_DL_PROGRESS_MS", "30");
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("musichub-dl-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn run_dl(
+        client: &reqwest::Client, url: &str, part: &Path, dir: &Path, expected: Option<u64>,
+        cancel_rx: &mut watch::Receiver<bool>, pause_rx: &mut watch::Receiver<bool>,
+        events: &Arc<Mutex<Vec<DlEvent>>>,
+        refresh: &mut (dyn FnMut() -> DlUrlFuture + Send),
+    ) -> Result<u64, DlError> {
+        let ev = events.clone();
+        let mut on_event = |e: &DlEvent| { ev.lock().unwrap().push(e.clone()); };
+        stream_download_resilient(client, url, "https://example.test/", part, expected, false, false, dir, cancel_rx, pause_rx, &mut on_event, refresh).await
+    }
+
+    fn new_ctl() -> (watch::Sender<bool>, watch::Receiver<bool>, watch::Sender<bool>, watch::Receiver<bool>) {
+        let (c_tx, c_rx) = watch::channel(false);
+        let (p_tx, p_rx) = watch::channel(false);
+        (c_tx, c_rx, p_tx, p_rx)
+    }
+
+    #[test]
+    fn resumes_after_disconnect_with_range() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(200_000, 3);
+            let c = content.clone();
+            let ranges = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+            let r2 = ranges.clone();
+            let base = spawn_server(move |_path, range, count, stream| {
+                r2.lock().unwrap().push(range);
+                if count == 1 {
+                    serve_content(stream, &c, range, false, Some(70_000), 0);
+                } else {
+                    serve_content(stream, &c, range, false, None, 0);
+                }
+            });
+            let dir = temp_dir("resume");
+            let part = dir.join("a.part");
+            let (c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let res = run_dl(&test_client(2000), &format!("{base}/song"), &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            let _ = c_tx;
+            assert!(matches!(res, Ok(n) if n == content.len() as u64), "res={:?}", res.as_ref().map_err(|e| match e { DlError::Fatal(m) => m.clone(), DlError::Cancelled => "cancelled".into() }));
+            assert_eq!(std::fs::read(&part).unwrap(), content);
+            let seen = ranges.lock().unwrap().clone();
+            assert_eq!(seen, vec![None, Some(70_000)], "server saw ranges {seen:?}");
+            let evs = events.lock().unwrap();
+            assert!(evs.iter().any(|e| e.stage == "retry" || e.stage == "resuming"), "expected resume/retry event");
+            assert!(evs.iter().any(|e| e.stage == "downloading" && e.received == content.len() as u64 && e.percent == 100));
+        });
+    }
+
+    #[test]
+    fn stalls_then_resumes_after_idle_timeout() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(180_000, 5);
+            let c = content.clone();
+            let base = spawn_server(move |_path, range, count, stream| {
+                if count == 1 {
+                    serve_content(stream, &c, range, false, Some(60_000), 0);
+                    // Keep the connection open and silent longer than the idle timeout.
+                    std::thread::sleep(Duration::from_millis(2200));
+                } else {
+                    serve_content(stream, &c, range, false, None, 0);
+                }
+            });
+            let dir = temp_dir("stall");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let res = run_dl(&test_client(700), &format!("{base}/song"), &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            let n = match res { Ok(n) => n, Err(DlError::Fatal(m)) => panic!("fatal: {m}"), Err(DlError::Cancelled) => panic!("cancelled") };
+            assert_eq!(n, content.len() as u64);
+            assert_eq!(std::fs::read(&part).unwrap(), content);
+        });
+    }
+
+    #[test]
+    fn restarts_cleanly_when_server_ignores_range() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(120_000, 7);
+            let c = content.clone();
+            let base = spawn_server(move |_path, range, count, stream| {
+                if count == 1 {
+                    serve_content(stream, &c, range, false, Some(40_000), 0);
+                } else {
+                    serve_content(stream, &c, range, true, None, 0);
+                }
+            });
+            let dir = temp_dir("norange");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let res = run_dl(&test_client(2000), &format!("{base}/song"), &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            let n = match res { Ok(n) => n, Err(DlError::Fatal(m)) => panic!("fatal: {m}"), Err(DlError::Cancelled) => panic!("cancelled") };
+            assert_eq!(n, content.len() as u64);
+            assert_eq!(std::fs::read(&part).unwrap(), content, "file must not contain duplicated leading bytes");
+        });
+    }
+
+    #[test]
+    fn refreshes_expired_link_and_retries_5xx() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(90_000, 9);
+            let c = content.clone();
+            let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+            let p2 = paths.clone();
+            let base = spawn_server(move |path, range, _count, stream| {
+                p2.lock().unwrap().push(path.to_string());
+                match path {
+                    "/expired" => serve_status(stream, "403 Forbidden"),
+                    "/busy" => serve_status(stream, "503 Service Unavailable"),
+                    "/fresh" => serve_content(stream, &c, range, false, None, 0),
+                    _ => serve_status(stream, "404 Not Found"),
+                }
+            });
+            let dir = temp_dir("refresh");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let fresh = format!("{base}/fresh");
+            let busy = format!("{base}/busy");
+            let step = Arc::new(AtomicUsize::new(0));
+            let step2 = step.clone();
+            let mut refresh = move || -> DlUrlFuture {
+                let n = step2.fetch_add(1, Ordering::SeqCst);
+                let u = if n == 0 { busy.clone() } else { fresh.clone() };
+                Box::pin(async move { Ok((u, Some(90_000))) })
+            };
+            let res = run_dl(&test_client(2000), &format!("{base}/expired"), &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            let n = match res { Ok(n) => n, Err(DlError::Fatal(m)) => panic!("fatal: {m}"), Err(DlError::Cancelled) => panic!("cancelled") };
+            assert_eq!(n, content.len() as u64);
+            assert_eq!(std::fs::read(&part).unwrap(), content);
+            let seen = paths.lock().unwrap().clone();
+            assert_eq!(seen.first().map(String::as_str), Some("/expired"));
+            assert!(seen.iter().any(|p| p == "/busy"), "should have tried the refreshed link that returned 503: {seen:?}");
+            assert!(seen.iter().any(|p| p == "/fresh"), "should have retried after 503: {seen:?}");
+        });
+    }
+
+    #[test]
+    fn cancel_stops_download_quickly() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(400_000, 11);
+            let c = content.clone();
+            let base = spawn_server(move |_path, range, _count, stream| {
+                serve_content(stream, &c, range, false, None, 25);
+            });
+            let dir = temp_dir("cancel");
+            let part = dir.join("a.part");
+            let (c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ev2 = events.clone();
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled2 = cancelled.clone();
+            let t0 = std::time::Instant::now();
+            let client = test_client(2000);
+            let url = format!("{base}/slow");
+            let dl = run_dl(&client, &url, &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh);
+            let trigger = async {
+                loop {
+                    if ev2.lock().unwrap().iter().any(|e| e.received > 0) { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                c_tx.send(true).unwrap();
+                cancelled2.store(true, Ordering::SeqCst);
+            };
+            let (res, _) = tokio::join!(dl, trigger);
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert!(matches!(res, Err(DlError::Cancelled)), "expected cancel");
+            assert!(t0.elapsed() < Duration::from_secs(5), "cancel took too long: {:?}", t0.elapsed());
+        });
+    }
+
+    #[test]
+    fn pause_keeps_partial_and_resumes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(260_000, 13);
+            let c = content.clone();
+            let ranges = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+            let r2 = ranges.clone();
+            let base = spawn_server(move |_path, range, _count, stream| {
+                r2.lock().unwrap().push(range);
+                serve_content(stream, &c, range, false, None, 20);
+            });
+            let dir = temp_dir("pause");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ev2 = events.clone();
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let client = test_client(2000);
+            let url = format!("{base}/slow");
+            let dl = run_dl(&client, &url, &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh);
+            let controller = async {
+                loop {
+                    if ev2.lock().unwrap().iter().any(|e| e.received > 0) { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                p_tx.send(true).unwrap();
+                // paused event must arrive promptly
+                let mut saw_paused = false;
+                for _ in 0..200 {
+                    if ev2.lock().unwrap().iter().any(|e| e.stage == "paused") { saw_paused = true; break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(saw_paused, "expected paused event");
+                let size_paused = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let size_later = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                assert_eq!(size_paused, size_later, "no bytes should arrive while paused");
+                assert!(size_paused > 0 && size_paused < content.len() as u64);
+                p_tx.send(false).unwrap();
+            };
+            let (res, _) = tokio::join!(dl, controller);
+            let n = match res { Ok(n) => n, Err(DlError::Fatal(m)) => panic!("fatal: {m}"), Err(DlError::Cancelled) => panic!("cancelled") };
+            assert_eq!(n, content.len() as u64);
+            assert_eq!(std::fs::read(&part).unwrap(), content);
+            let evs = events.lock().unwrap();
+            assert!(evs.iter().any(|e| e.stage == "resumed"));
+            assert!(ranges.lock().unwrap().iter().any(|r| r.is_some()), "resume must use a Range request");
+        });
+    }
+
+    #[test]
+    fn keeps_partial_after_retries_exhausted() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let content = test_content(150_000, 15);
+            let c = content.clone();
+            let base = spawn_server(move |_path, range, count, stream| {
+                if count == 1 {
+                    serve_content(stream, &c, range, false, Some(30_000), 0);
+                } else {
+                    serve_status(stream, "503 Service Unavailable");
+                }
+            });
+            let dir = temp_dir("exhaust");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let res = run_dl(&test_client(2000), &format!("{base}/song"), &part, &dir, Some(content.len() as u64), &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            match res {
+                Err(DlError::Fatal(msg)) => {
+                    assert!(msg.contains("已自动重试"), "msg={msg}");
+                    assert!(msg.contains("已保留断点"), "msg={msg}");
+                }
+                other => panic!("expected fatal, got {:?}", other.map_err(|e| match e { DlError::Fatal(m) => m, DlError::Cancelled => "cancelled".into() })),
+            }
+            assert_eq!(std::fs::metadata(&part).unwrap().len(), 30_000);
+            assert_eq!(std::fs::read(&part).unwrap(), content[..30_000]);
+        });
+    }
+
+    #[test]
+    fn restarts_when_remote_file_changes_after_refresh() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        setup_env();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let old = test_content(140_000, 21);
+            let new = test_content(100_000, 22);
+            let old_c = old.clone();
+            let new_c = new.clone();
+            let base = spawn_server(move |_path, range, count, stream| {
+                // count 1: old file cut at 60KB; count 2: 206 for the *new* file at 60KB-
+                // (total differs -> client must restart); count 3: full new file.
+                match count {
+                    1 => serve_content(stream, &old_c, range, false, Some(60_000), 0),
+                    2 => {
+                        let total = new_c.len() as u64;
+                        let start = range.unwrap_or(0);
+                        let body = &new_c[start as usize..];
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", start, total - 1, total, body.len());
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    _ => serve_content(stream, &new_c, range, false, None, 0),
+                }
+            });
+            let dir = temp_dir("changed");
+            let part = dir.join("a.part");
+            let (_c_tx, mut c_rx, _p_tx, mut p_rx) = new_ctl();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut refresh = || -> DlUrlFuture { Box::pin(async { Err("no refresh".into()) }) };
+            let res = run_dl(&test_client(2000), &format!("{base}/song"), &part, &dir, None, &mut c_rx, &mut p_rx, &events, &mut refresh).await;
+            let n = match res { Ok(n) => n, Err(DlError::Fatal(m)) => panic!("fatal: {m}"), Err(DlError::Cancelled) => panic!("cancelled") };
+            assert_eq!(n, new.len() as u64);
+            assert_eq!(std::fs::read(&part).unwrap(), new);
+        });
+    }
 }

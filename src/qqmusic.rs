@@ -169,6 +169,203 @@ pub async fn search(client: &Client, cred: &QqCred, keyword: &str, limit: usize)
     Ok(list.iter().map(normalize).collect())
 }
 
+fn pick_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() { return s; }
+        }
+    }
+    ""
+}
+
+fn pick_i64(v: &Value, keys: &[&str]) -> i64 {
+    for k in keys {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_i64()) {
+            return n;
+        }
+        if let Some(n) = v.get(*k).and_then(|x| x.as_str()).and_then(|s| s.trim().parse::<i64>().ok()) {
+            return n;
+        }
+    }
+    0
+}
+
+fn year_from_date(s: &str) -> i64 {
+    let t = s.trim();
+    if t.len() >= 4 {
+        if let Ok(y) = t[..4].parse::<i64>() { return y; }
+    }
+    if let Ok(ms) = t.parse::<i64>() {
+        if ms > 100_000_000_000 { return chrono::DateTime::from_timestamp(ms / 1000, 0).map(|d| chrono::Datelike::year(&d) as i64).unwrap_or(0); }
+    }
+    0
+}
+
+fn mobile_search_list<'a>(d: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    let body = &d["body"];
+    for k in keys {
+        if let Some(arr) = body.get(*k).and_then(|v| v.as_array()) {
+            if !arr.is_empty() { return arr.iter().collect(); }
+        }
+        if let Some(arr) = body.get(*k).and_then(|v| v.get("list")).and_then(|v| v.as_array()) {
+            if !arr.is_empty() { return arr.iter().collect(); }
+        }
+    }
+    Vec::new()
+}
+
+/// Album search using the mobile search endpoint (`search_type=2`).
+pub async fn search_albums(client: &Client, cred: &QqCred, keyword: &str, limit: usize) -> Result<Vec<Value>, String> {
+    let sid: u64 = rand::thread_rng().gen_range(100000000000u64..999999999999u64);
+    let d = call(client, cred, "music.search.SearchCgiService", "DoSearchForQQMusicMobile", json!({
+        "searchid": sid.to_string(), "query": keyword, "search_type": 2, "num_per_page": limit, "page_num": 1, "highlight": true, "grp": true
+    })).await?;
+    let items = mobile_search_list(&d, &["item_album", "album", "item_album_list"]);
+    Ok(items.into_iter().map(|raw| {
+        let src = if raw["basic_info"].is_object() { &raw["basic_info"] } else { raw };
+        let mid = pick_str(src, &["albumMid", "albummid", "album_mid", "mid"]).to_string();
+        let id = pick_i64(src, &["albumID", "albumid", "album_id", "id", "docid"]);
+        let name = pick_str(src, &["albumName", "albumname", "album_name", "name", "title"]).to_string();
+        let mut artist = pick_str(src, &["singerName", "singername", "singer_name", "singername_hilight", "singerName_hilight"]).to_string();
+        if artist.is_empty() {
+            for arr_key in ["singer_list", "singerList", "singer", "singers", "artist_list"] {
+                if let Some(arr) = raw.get(arr_key).and_then(|v| v.as_array()) {
+                    let names: Vec<&str> = arr.iter().map(|x| {
+                        if let Some(s) = x.as_str() { s } else { pick_str(x, &["name", "singerName", "singername", "title"]) }
+                    }).filter(|s| !s.is_empty()).collect();
+                    if !names.is_empty() { artist = names.join("/"); break; }
+                }
+            }
+        }
+        let description = pick_str(raw, &["description", "desc", "subtitle", "subTitle"]);
+        // Mobile album cards embed the artist name and date in a highlighted description
+        // such as "<em>周杰伦</em>  2026-03-25".
+        let desc_plain = description.replace("<em>", "").replace("</em>", "").replace("&nbsp;", " ");
+        if artist.is_empty() && !desc_plain.trim().is_empty() {
+            artist = desc_plain.split_whitespace().next().unwrap_or("").to_string();
+        }
+        let mut pic = pick_str(raw, &["albumPic", "album_pic", "pic", "cover", "photo", "albumPicUrl"]).to_string();
+        if pic.is_empty() && !mid.is_empty() {
+            pic = format!("https://y.qq.com/music/photo_new/T002R300x300M000{mid}.jpg");
+        }
+        if pic.starts_with("http://") { pic = pic.replacen("http://", "https://", 1); }
+        let mut date = pick_str(src, &["publishDate", "publish_date", "time_public", "publicTime", "public_time", "publishTime", "publish_time"]).to_string();
+        if date.is_empty() {
+            if let Some(pos) = desc_plain.find(|c: char| c.is_ascii_digit()) {
+                let tail: String = desc_plain[pos..].chars().take(10).collect();
+                if tail.len() >= 4 && tail[..4].chars().all(|c| c.is_ascii_digit()) { date = tail; }
+            }
+        }
+        json!({
+            "id": id,
+            "mid": mid,
+            "name": if name.is_empty() { "未知专辑".to_string() } else { name },
+            "artist": artist,
+            "pic": pic,
+            "year": year_from_date(&date),
+            "song_count": pick_i64(src, &["songNum", "songnum", "song_num", "songnum_new", "songCount", "song_count", "totalNum", "total_num", "count", "size", "track_count"]),
+            "company": pick_str(src, &["company", "companyName", "company_name"]),
+            "source": "qq",
+        })
+    }).collect())
+}
+
+/// Artist search using the mobile search endpoint (`search_type=1`).
+pub async fn search_artists(client: &Client, cred: &QqCred, keyword: &str, limit: usize) -> Result<Vec<Value>, String> {
+    let sid: u64 = rand::thread_rng().gen_range(100000000000u64..999999999999u64);
+    let d = call(client, cred, "music.search.SearchCgiService", "DoSearchForQQMusicMobile", json!({
+        "searchid": sid.to_string(), "query": keyword, "search_type": 1, "num_per_page": limit, "page_num": 1, "highlight": true, "grp": true
+    })).await?;
+    let items = mobile_search_list(&d, &["item_singer", "singer", "item_singer_list"]);
+    Ok(items.into_iter().map(|raw| {
+        let src = if raw["basic_info"].is_object() { &raw["basic_info"] } else { raw };
+        let mid = pick_str(src, &["mid", "singerMID", "singerMid", "singermid", "singer_mid"]).to_string();
+        let name = pick_str(src, &["name", "title", "singerName", "singername", "singer_name"]).to_string();
+        let mut pic = pick_str(raw, &["pic", "singerPic", "singer_pic", "avatar", "avatarUrl", "headPic", "headpic", "photo"]).to_string();
+        if pic.is_empty() {
+            if let Some(p) = raw["pic"].get("pic").and_then(|x| x.as_str()) { pic = p.to_string(); }
+        }
+        if pic.is_empty() && !mid.is_empty() {
+            pic = format!("https://y.qq.com/music/photo_new/T001R300x300M000{mid}.jpg");
+        }
+        if pic.starts_with("http://") { pic = pic.replacen("http://", "https://", 1); }
+        let mut alias = pick_str(src, &["alias", "otherName", "other_name", "alia"]).to_string();
+        if alias.is_empty() {
+            alias = raw["alias"].as_array().or_else(|| raw["alia"].as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" / ")).unwrap_or_default();
+        }
+        json!({
+            "id": pick_i64(src, &["id", "singerID", "singer_id", "singid", "docid"]),
+            "mid": mid,
+            "name": if name.is_empty() { "未知歌手".to_string() } else { name },
+            "alias": alias,
+            "pic": pic,
+            "song_count": pick_i64(src, &["musicSize", "music_size", "songNum", "songnum", "songnum_new", "song_count"]),
+            "album_count": pick_i64(src, &["albumSize", "album_size", "albumNum", "albumnum", "albumnum", "album_count"]),
+            "source": "qq",
+        })
+    }).collect())
+}
+
+/// Album detail + all songs (normalized) for batch download.
+pub async fn album_detail(client: &Client, cred: &QqCred, album_mid: &str) -> Result<Value, String> {
+    let mid = album_mid.trim();
+    if mid.is_empty() { return Err("无效的专辑 ID".into()); }
+    let songs_res = call(client, cred, "music.musichallAlbum.AlbumSongList", "GetAlbumSongList", json!({
+        "albumMid": mid, "begin": 0, "num": 200, "order": 2
+    })).await?;
+    let songs: Vec<Value> = songs_res["songList"].as_array().map(|arr| {
+        arr.iter().filter_map(|x| {
+            let info = if x["songInfo"].is_object() { &x["songInfo"] } else { x };
+            if info["mid"].as_str().unwrap_or("").is_empty() { None } else { Some(normalize(info)) }
+        }).collect()
+    }).unwrap_or_default();
+    let info = call(client, cred, "music.musichallAlbum.AlbumInfoServer", "GetAlbumDetail", json!({ "albumMid": mid }))
+        .await.unwrap_or(Value::Null);
+    let basic = &info["basicInfo"];
+    let mut name = basic["albumName"].as_str().map(|s| s.to_string()).unwrap_or_default();
+    if name.is_empty() { name = songs.first().and_then(|s| s["album"].as_str()).unwrap_or("未知专辑").to_string(); }
+    let artist = info["singer"]["singerList"].as_array()
+        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join("/"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| songs.first().and_then(|s| s["artist"].as_str()).unwrap_or("").to_string());
+    let date = basic["publishDate"].as_str().unwrap_or("");
+    Ok(json!({
+        "id": pick_i64(basic, &["albumID", "albumId"]),
+        "mid": mid,
+        "name": name,
+        "artist": artist,
+        "pic": format!("https://y.qq.com/music/photo_new/T002R300x300M000{mid}.jpg"),
+        "year": year_from_date(date),
+        "company": info["company"]["name"].as_str().unwrap_or(""),
+        "description": basic["desc"].as_str().unwrap_or(""),
+        "songs": songs,
+        "song_count": songs.len(),
+        "source": "qq",
+    }))
+}
+
+/// Artist hot songs (normalized) for batch download.
+pub async fn artist_detail(client: &Client, cred: &QqCred, artist_mid: &str) -> Result<Value, String> {
+    let mid = artist_mid.trim();
+    if mid.is_empty() { return Err("无效的歌手 ID".into()); }
+    let d = call(client, cred, "musichall.song_list_server", "GetSingerSongList", json!({
+        "singerMid": mid, "order": 1, "begin": 0, "number": 100, "num": 100
+    })).await?;
+    let songs: Vec<Value> = d["songList"].as_array().map(|arr| {
+        arr.iter().filter_map(|x| {
+            let info = if x["songInfo"].is_object() { &x["songInfo"] } else { x };
+            if info["mid"].as_str().unwrap_or("").is_empty() { None } else { Some(normalize(info)) }
+        }).collect()
+    }).unwrap_or_default();
+    Ok(json!({
+        "mid": mid,
+        "songs": songs,
+        "song_count": songs.len(),
+        "source": "qq",
+    }))
+}
+
 pub async fn liked(client: &Client, cred: &QqCred) -> Result<Vec<Value>, String> {
     let d = call(client, cred, "music.srfDissInfo.DissInfo", "CgiGetDiss", json!({
         "disstid": 0, "dirid": 201, "tag": true, "song_begin": 0, "song_num": 500, "userinfo": true, "orderlist": true

@@ -1090,3 +1090,182 @@ button, .nav-item, .tab, .song-row, .playlist-card, .play-queue-item, .play-cove
   .player-progress input[type=range]:hover:active::-webkit-slider-thumb,
   .play-progress-row input[type=range]:hover:active::-webkit-slider-thumb { opacity: 1; transform: scale(1); }
 }
+
+/* ==================== v1.0.41: sidebar download status ==================== */
+.nav-item .ico { transform-origin: center; }
+.nav-item.is-downloading .ico { animation: navSpin 1s linear infinite; color: var(--accent-2); }
+.nav-item.is-downloading:not(.active) { color: #c7f4ea; }
+.nav-item.is-downloading span:last-child { font-variant-numeric: tabular-nums; font-weight: 600; }
+@keyframes navSpin { to { transform: rotate(360deg); } }
+
+/* ==================== v1.0.41: search types & cards ==================== */
+.sub-tabs { max-width: 360px; margin: -6px 0 14px; }
+.result-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.result-grid.empty-state { display: block; padding: 34px 18px; text-align: center; color: var(--muted); font-size: 13px; }
+.result-card { display: flex; align-items: center; gap: 13px; width: 100%; padding: 11px 12px; border-radius: 16px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.07); color: var(--text); text-align: left; transition: background .18s ease, border-color .18s ease, transform .18s ease; cursor: pointer; }
+.result-card:hover { background: rgba(255,255,255,.08); border-color: rgba(139,124,255,.42); transform: translateY(-1px); }
+.result-cover { width: 64px; height: 64px; flex: 0 0 64px; border-radius: 13px; object-fit: cover; background: linear-gradient(135deg, #282a42, #181a2a); }
+.artist-card .result-cover { border-radius: 50%; }
+.result-cover-fallback { display: grid; place-items: center; font-size: 24px; color: rgba(255,255,255,.4); }
+.result-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
+.result-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-meta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-arrow { flex: 0 0 auto; color: rgba(255,255,255,.32); display: inline-flex; align-items: center; }
+.result-grid.skeleton-grid .skeleton-card { pointer-events: none; }
+.result-grid.skeleton-grid .result-cover { border-radius: 13px; }
+.search-detail { margin-bottom: 18px; }
+.search-detail-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+.search-detail-main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.search-detail-cover { width: 58px; height: 58px; flex: 0 0 58px; border-radius: 12px; object-fit: cover; background: #1b1d2d; }
+.search-detail-copy { min-width: 0; }
+.search-detail-copy h2 { margin: 0 0 3px; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-detail-copy p { margin: 0; font-size: 12px; line-height: 1.5; }
+.search-detail-copy p + p { margin-top: 3px; }
+@media (max-width: 560px) {
+  .result-grid { grid-template-columns: 1fr; }
+  .sub-tabs { max-width: none; }
+  .result-cover { width: 54px; height: 54px; flex-basis: 54px; }
+}
+
+/* ==================== v1.0.41: settings auto-save & folder picker ==================== */
+.dir-picker { cursor: pointer; caret-color: transparent; }
+.settings-autosave-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 4px 0; min-height: 20px; }
+.settings-autosave-status { margin: 0; padding: 0; min-height: 0; font-size: 12px; text-align: right; }
+.settings-autosave-status:empty { display: none; }
+
+/* ==================== v1.0.41: download center ==================== */
+.downloads-head { gap: 12px; }
+.downloads-head .btn:disabled { opacity: .45; }
+.task-section + .task-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+.task-section-head { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.task-section-head h3 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: .2px; color: #dfe3f2; }
+.task-section-count { min-width: 24px; padding: 1px 8px; border-radius: 999px; font-size: 11px; color: #cfd5ea; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.1); text-align: center; }
+.task-list.empty-state { padding: 22px 14px; border-radius: 14px; border: 1px dashed rgba(255,255,255,.12); background: rgba(255,255,255,.02); }
+.task-card { position: relative; padding: 13px 15px 12px; border-radius: 15px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.08); transition: border-color .18s ease, background .18s ease; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.task-card:hover { background: rgba(255,255,255,.06); border-color: rgba(255,255,255,.14); }
+.task-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.task-main { min-width: 0; flex: 1; }
+.task-card .task-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 14px; font-weight: 600; }
+.task-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-artist { flex: 0 1 auto; min-width: 0; font-size: 12px; font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-msg { margin-top: 5px; font-size: 12px; color: var(--muted); line-height: 1.5; word-break: break-word; }
+.task-msg.err { color: #ff8ea2; }
+.task-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 5px; min-height: 18px; font-size: 12px; color: #b9c0d6; font-variant-numeric: tabular-nums; }
+.task-bytes { color: #e3e7f5; font-weight: 600; }
+.task-speed { color: var(--accent-2); }
+.task-eta { color: var(--muted); }
+.task-state { color: var(--muted); }
+.task-state.retry { color: var(--warn); }
+.task-state.paused { color: #ffd88a; }
+.task-card .progress { margin-top: 10px; height: 6px; }
+.task-card.running .progress > i { background: linear-gradient(90deg, #8b7cff, #5ee0c0); }
+.task-card.paused .progress > i { background: linear-gradient(90deg, #b9a45f, #ffd166); }
+.task-card.error { border-color: rgba(255,107,138,.32); }
+.task-card.error .progress > i { background: var(--danger); }
+.task-card.cancelling { opacity: .78; }
+.task-right { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.task-pct { min-width: 44px; text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.task-actions { display: inline-flex; align-items: center; gap: 6px; }
+.task-action-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: 10px; border: 1px solid rgba(255,255,255,.10); background: rgba(255,255,255,.06); color: #dfe3f2; transition: background .15s ease, color .15s ease, opacity .15s ease, border-color .15s ease; }
+.task-action-btn svg { display: block; pointer-events: none; }
+.task-action-btn:hover { background: rgba(255,255,255,.14); color: #fff; }
+.task-action-btn:disabled { opacity: .4; cursor: default; }
+.task-pause-btn.active { color: #ffd166; border-color: rgba(255,209,102,.4); background: rgba(255,209,102,.14); }
+.task-cancel-btn:hover { background: rgba(255,107,138,.22); border-color: rgba(255,107,138,.45); color: #ff9db0; }
+.task-trash-btn { color: #ff5f73; border-color: rgba(255,95,115,.28); background: rgba(255,95,115,.10); }
+.task-trash-btn:hover { background: rgba(255,95,115,.24); border-color: rgba(255,95,115,.55); color: #ff8b9b; }
+/* Desktop: action buttons (pause / X / trash) appear while hovering the card. */
+@media (hover: hover) and (pointer: fine) {
+  .task-card .task-actions { opacity: 0; pointer-events: none; transform: translateX(4px); transition: opacity .16s ease, transform .16s ease; }
+  .task-card:hover .task-actions, .task-card:focus-within .task-actions, .task-card.actions-open .task-actions { opacity: 1; pointer-events: auto; transform: none; }
+}
+/* Touch devices: tap the card once to reveal its action buttons. */
+@media (hover: none), (pointer: coarse) {
+  .task-card .task-actions { opacity: 0; pointer-events: none; transition: opacity .16s ease; }
+  .task-card.actions-open .task-actions { opacity: 1; pointer-events: auto; }
+}
+/* Pending re-download confirmation: the highlighted yellow card always shows its cancel X. */
+.task-card.confirm .task-actions { opacity: 1 !important; pointer-events: auto !important; transform: none !important; }
+.task-card.confirm { border: 1.5px solid rgba(255,209,102,.8); background: linear-gradient(100deg, rgba(255,209,102,.15), rgba(255,209,102,.05)); box-shadow: 0 0 0 3px rgba(255,209,102,.10), 0 8px 26px rgba(255,180,60,.10); }
+.task-card.confirm:hover { border-color: rgba(255,209,102,.96); background: linear-gradient(100deg, rgba(255,209,102,.19), rgba(255,209,102,.08)); }
+.task-card.confirm .task-pct { min-width: 0; color: #ffd166; font-weight: 700; }
+.task-confirm-msg { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 6px; font-size: 12px; color: #ffe2a0; line-height: 1.5; }
+.task-confirm-msg svg { flex: 0 0 auto; color: #ffd166; }
+.task-prev-path { flex: 1 1 100%; color: rgba(255,226,160,.62); font-size: 11px; word-break: break-all; }
+.task-confirm-btn { padding: 6px 12px; border-radius: 10px; white-space: nowrap; }
+.btn-warn { background: linear-gradient(120deg, #ffd166, #ffb84d); color: #2a1c00; font-weight: 700; border-color: transparent; box-shadow: 0 8px 22px rgba(255,184,77,.28); }
+.btn-warn:hover { background: linear-gradient(120deg, #ffe08a, #ffc466); box-shadow: 0 10px 26px rgba(255,184,77,.38); }
+.btn-warn:disabled { opacity: .5; }
+.task-retry-btn { display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px; border-radius: 10px; white-space: nowrap; }
+.task-retry-btn svg { flex: 0 0 auto; }
+.task-path { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 6px; font-size: 11px; color: #7f88a2; line-height: 1.5; word-break: break-all; }
+.task-path-text { word-break: break-all; }
+.task-when { color: #6f7892; white-space: nowrap; }
+.task-done-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 11px; color: #8ff0da; background: rgba(94,224,192,.10); border: 1px solid rgba(94,224,192,.28); white-space: nowrap; }
+.task-card.done { border-color: rgba(94,224,192,.16); }
+@media (max-width: 560px) {
+  .task-card { padding: 12px; }
+  .task-right { gap: 6px; }
+  .task-pct { min-width: 0; }
+}
+
+/* ==================== v1.0.41: Cover Flow polish ==================== */
+.cover-flow-top { justify-content: flex-start; }
+.cover-flow-download { margin-left: auto; width: 42px; height: 42px; border-radius: 50%; border: 1px solid rgba(255,255,255,.16); background: rgba(255,255,255,.07); color: #fff; opacity: 0; pointer-events: none; transform: translateY(-4px); transition: opacity .22s ease, transform .22s ease, background .18s ease, border-color .18s ease; backdrop-filter: blur(10px); }
+.cover-flow-download:hover { background: rgba(var(--cf-rgb), .34); border-color: rgba(var(--cf-rgb), .6); }
+.cover-flow.cf-mouse-active .cover-flow-download { opacity: 1; pointer-events: auto; transform: none; }
+@media (hover: none), (pointer: coarse) {
+  .cover-flow.cf-mouse-active .cover-flow-download { opacity: 0; pointer-events: none; }
+}
+/* Banding fix: a dense 16-stop radial ramp rendered on its own layer and
+   blurred with a large radius.  The blur smooths the 8-bit alpha steps so the
+   glow fades continuously instead of showing concentric colour bands. */
+.cover-flow-glow {
+  left: 50%; top: 35%; width: min(96vh, 920px); aspect-ratio: 1 / 1;
+  background: none; border-radius: 0; overflow: visible; z-index: auto;
+  opacity: 1; transition: none;
+}
+.cover-flow-glow::before {
+  content: ""; position: absolute; inset: 4%; border-radius: 50%;
+  background: radial-gradient(circle,
+    rgba(var(--cf-rgb), .46) 0%,
+    rgba(var(--cf-rgb), .425) 7%,
+    rgba(var(--cf-rgb), .39) 14%,
+    rgba(var(--cf-rgb), .35) 21%,
+    rgba(var(--cf-rgb), .31) 28%,
+    rgba(var(--cf-rgb), .27) 35%,
+    rgba(var(--cf-rgb), .23) 42%,
+    rgba(var(--cf-rgb), .195) 48%,
+    rgba(var(--cf-rgb), .16) 54%,
+    rgba(var(--cf-rgb), .125) 60%,
+    rgba(var(--cf-rgb), .095) 66%,
+    rgba(var(--cf-rgb), .068) 72%,
+    rgba(var(--cf-rgb), .045) 77%,
+    rgba(var(--cf-rgb), .026) 82%,
+    rgba(var(--cf-rgb), .012) 87%,
+    rgba(var(--cf-rgb), .004) 91%,
+    rgba(var(--cf-rgb), 0) 95%);
+  filter: blur(36px);
+  -webkit-filter: blur(36px);
+  transform: scale(1.05);
+  will-change: filter;
+}
+.cf-halo {
+  inset: -30px; border-radius: 44px;
+  background: radial-gradient(ellipse at center,
+    rgba(var(--cf-rgb), .60) 0%,
+    rgba(var(--cf-rgb), .52) 10%,
+    rgba(var(--cf-rgb), .45) 20%,
+    rgba(var(--cf-rgb), .37) 30%,
+    rgba(var(--cf-rgb), .29) 40%,
+    rgba(var(--cf-rgb), .21) 49%,
+    rgba(var(--cf-rgb), .145) 57%,
+    rgba(var(--cf-rgb), .09) 65%,
+    rgba(var(--cf-rgb), .05) 72%,
+    rgba(var(--cf-rgb), .022) 79%,
+    rgba(var(--cf-rgb), .008) 85%,
+    rgba(var(--cf-rgb), 0) 92%);
+  filter: blur(16px);
+  -webkit-filter: blur(16px);
+  transition: opacity .34s ease;
+}

@@ -38,7 +38,7 @@ pub fn http_client() -> Client {
         .expect("http client")
 }
 
-fn error_chain(err: &dyn std::error::Error) -> String {
+pub fn error_chain(err: &dyn std::error::Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(src) = source {
@@ -502,6 +502,132 @@ pub async fn search(client: &Client, keyword: &str, limit: usize, cookie: &str) 
         return Err(format!("搜索失败: {}", data["message"].as_str().unwrap_or("未知错误")));
     }
     Ok(data["result"]["songs"].as_array().map(|a| a.iter().map(normalize_song).collect()).unwrap_or_default())
+}
+
+fn publish_year(ms: i64) -> i64 {
+    if ms > 0 {
+        chrono::DateTime::from_timestamp(ms / 1000, 0)
+            .map(|d| chrono::Datelike::year(&d) as i64)
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn joined_names(v: &Value) -> String {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x["name"].as_str().filter(|s| !s.is_empty())).collect::<Vec<_>>().join("/"))
+        .unwrap_or_default()
+}
+
+/// Album search (`type=10`) – normalized album cards for the search page.
+pub async fn search_albums(client: &Client, keyword: &str, limit: usize, cookie: &str) -> Result<Vec<Value>, String> {
+    let builder = client
+        .post(SEARCH_API)
+        .headers(base_headers(cookie))
+        .form(&[("s", keyword.to_string()), ("type", "10".into()), ("limit", limit.to_string()), ("offset", "0".into())]);
+    let resp = send_retry(builder, "搜索专辑失败").await?;
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if data["code"].as_i64() != Some(200) {
+        return Err(format!("搜索专辑失败: {}", data["message"].as_str().unwrap_or("未知错误")));
+    }
+    Ok(data["result"]["albums"].as_array().map(|arr| arr.iter().map(|a| {
+        let artist = &a["artist"];
+        let mut artist_name = artist["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("").to_string();
+        if artist_name.is_empty() { artist_name = joined_names(&a["artists"]); }
+        let artist_id = artist["id"].as_i64()
+            .or_else(|| a["artists"].as_array().and_then(|xs| xs.first()).and_then(|x| x["id"].as_i64()))
+            .unwrap_or(0);
+        let pic = a["picUrl"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| a["blurPicUrl"].as_str())
+            .unwrap_or("");
+        let publish_ms = a["publishTime"].as_i64().unwrap_or(0);
+        json!({
+            "id": a["id"].as_i64().unwrap_or(0),
+            "name": a["name"].as_str().unwrap_or("未知专辑"),
+            "artist": artist_name,
+            "artist_id": artist_id,
+            "pic": pic,
+            "year": publish_year(publish_ms),
+            "song_count": a["size"].as_i64().unwrap_or(0),
+            "company": a["company"].as_str().unwrap_or(""),
+            "source": "ne",
+        })
+    }).collect()).unwrap_or_default())
+}
+
+/// Artist search (`type=100`) – normalized artist cards for the search page.
+pub async fn search_artists(client: &Client, keyword: &str, limit: usize, cookie: &str) -> Result<Vec<Value>, String> {
+    let builder = client
+        .post(SEARCH_API)
+        .headers(base_headers(cookie))
+        .form(&[("s", keyword.to_string()), ("type", "100".into()), ("limit", limit.to_string()), ("offset", "0".into())]);
+    let resp = send_retry(builder, "搜索歌手失败").await?;
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if data["code"].as_i64() != Some(200) {
+        return Err(format!("搜索歌手失败: {}", data["message"].as_str().unwrap_or("未知错误")));
+    }
+    Ok(data["result"]["artists"].as_array().map(|arr| arr.iter().map(|a| {
+        let alias_val = if a["alias"].as_array().map(|x| !x.is_empty()).unwrap_or(false) { &a["alias"] } else { &a["alia"] };
+        let alias = alias_val.as_array().map(|xs| xs.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" / ")).unwrap_or_default();
+        json!({
+            "id": a["id"].as_i64().unwrap_or(0),
+            "name": a["name"].as_str().unwrap_or("未知歌手"),
+            "alias": alias,
+            "pic": a["picUrl"].as_str().or_else(|| a["img1v1Url"].as_str()).unwrap_or(""),
+            "song_count": a["musicSize"].as_i64().unwrap_or(0),
+            "album_count": a["albumSize"].as_i64().unwrap_or(0),
+            "source": "ne",
+        })
+    }).collect()).unwrap_or_default())
+}
+
+/// Album detail + complete track list (normalized songs) for batch download.
+pub async fn album_detail(client: &Client, album_id: i64, cookie: &str) -> Result<Value, String> {
+    let builder = client
+        .get(format!("https://music.163.com/api/v1/album/{album_id}"))
+        .headers(base_headers(cookie));
+    let resp = send_retry(builder, "获取专辑详情失败").await?;
+    let data: Value = resp.json().await.map_err(|e| format!("解析专辑详情失败: {e}"))?;
+    if data["code"].as_i64().is_some_and(|c| c != 200) {
+        return Err(format!("获取专辑失败: {}", data["message"].as_str().unwrap_or("未知错误")));
+    }
+    let al = &data["album"];
+    let songs: Vec<Value> = data["songs"].as_array().map(|arr| arr.iter().map(normalize_song).collect()).unwrap_or_default();
+    let mut artist_name = al["artist"]["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("").to_string();
+    if artist_name.is_empty() { artist_name = joined_names(&al["artists"]); }
+    Ok(json!({
+        "id": album_id,
+        "name": al["name"].as_str().unwrap_or("未知专辑"),
+        "artist": artist_name,
+        "pic": al["picUrl"].as_str().filter(|s| !s.is_empty()).or_else(|| al["blurPicUrl"].as_str()).unwrap_or(""),
+        "year": publish_year(al["publishTime"].as_i64().unwrap_or(0)),
+        "company": al["company"].as_str().unwrap_or(""),
+        "description": al["description"].as_str().unwrap_or(""),
+        "songs": songs,
+        "song_count": songs.len(),
+        "source": "ne",
+    }))
+}
+
+/// Hot songs of an artist (up to 50) for batch download.
+pub async fn artist_detail(client: &Client, artist_id: i64, cookie: &str) -> Result<Value, String> {
+    let builder = client
+        .get("https://music.163.com/api/artist/top/song")
+        .headers(base_headers(cookie))
+        .query(&[("id", artist_id.to_string())]);
+    let resp = send_retry(builder, "获取歌手歌曲失败").await?;
+    let data: Value = resp.json().await.map_err(|e| format!("解析歌手歌曲失败: {e}"))?;
+    if data["code"].as_i64().is_some_and(|c| c != 200) {
+        return Err(format!("获取歌手歌曲失败: {}", data["message"].as_str().unwrap_or("未知错误")));
+    }
+    let songs: Vec<Value> = data["songs"].as_array().map(|arr| arr.iter().map(normalize_song).collect()).unwrap_or_default();
+    Ok(json!({
+        "id": artist_id,
+        "songs": songs,
+        "song_count": songs.len(),
+        "source": "ne",
+    }))
 }
 
 // ==================== Account / library ====================

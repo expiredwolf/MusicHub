@@ -112,7 +112,8 @@ MusicHub $versionDisplay 独立运行版（Windows 8.1 x64 / Windows 10 x64 / Wi
      以便 Windows 媒体控制卡片正确显示 MusicHub 名称和图标。
   3. 账号会话与设置保存在 %APPDATA%\MusicHub 下，凭证使用 Windows DPAPI 加密。
   4. 默认下载目录：系统「音乐」文件夹下的 Music_Hub\Netease_Download 与 Music_Hub\QQ_Music_Download
-     （安装时自动创建；也可在设置页或下载任务中点击「打开」/「打开文件夹」直接查看）。
+     （安装时自动创建；设置页点击下载目录文本框可直接选择文件夹，设置修改后自动保存；
+       也可在设置页或已下载任务中点击「打开」/「打开文件夹」直接查看）。
 
 兼容性摘要：
   * 最低支持 64 位 Windows 8.1（NT 6.3），并兼容 Windows 10 / 11。
