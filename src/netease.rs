@@ -23,6 +23,8 @@ const SEARCH_API: &str = "https://music.163.com/api/cloudsearch/pc";
 const PLAYLIST_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
 const WX_AUTH_URL: &str = "https://music.163.com/api/sns/authorize?callbackType=Login&clientType=web2&forcelogin=true&snsType=10";
 const WX_LP_URL: &str = "https://lp.open.weixin.qq.com/connect/l/qrconnect";
+const WX_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const WX_BROWSER_REFERER: &str = "https://open.weixin.qq.com/";
 
 pub fn http_client() -> Client {
     Client::builder()
@@ -203,10 +205,30 @@ pub async fn wx_start() -> Result<WxStart, String> {
         .http1_only()
         .build()
         .map_err(|e| e.to_string())?;
+    // Seed the same device fingerprint cookies the web login page sets via JS.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let nuid = format!("{:032x}", rand::thread_rng().gen::<u128>());
+    let site = url::Url::parse("https://music.163.com/").unwrap();
+    let _ = jar.add_cookie_str(&format!("_ntes_nuid={nuid}; Path=/"), &site);
+    let _ = jar.add_cookie_str(&format!("_ntes_nnid={nuid},{now_ms}; Path=/"), &site);
+    let _ = jar.add_cookie_str(&format!("WNMCID={nuid}.{now_ms}.01.0; Path=/"), &site);
+    // Warm up the web session cookies like a real browser would before OAuth.
+    let _ = client
+        .get("https://music.163.com/")
+        .header(USER_AGENT, WX_WEB_UA)
+        .header(REFERER, REF)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .send()
+        .await;
     let resp = client
         .get(WX_AUTH_URL)
-        .header(USER_AGENT, UA)
+        .header(USER_AGENT, WX_WEB_UA)
         .header(REFERER, REF)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
         .send()
         .await
         .map_err(|e| format!("打开网易云微信授权失败: {e}"))?;
@@ -225,7 +247,7 @@ pub async fn wx_start() -> Result<WxStart, String> {
         .ok_or_else(|| "未能从微信授权页获取 uuid".to_string())?;
     let img = client
         .get(format!("https://open.weixin.qq.com/connect/qrcode/{uuid}"))
-        .header(USER_AGENT, UA)
+        .header(USER_AGENT, WX_WEB_UA)
         .header(REFERER, "https://open.weixin.qq.com/connect/qrconnect")
         .send()
         .await
@@ -270,7 +292,9 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
         .client
         .get(WX_LP_URL)
         .query(&query)
+        .header(USER_AGENT, WX_WEB_UA)
         .header(REFERER, "https://open.weixin.qq.com/connect/qrconnect")
+        .header("Accept", "*/*")
         .timeout(std::time::Duration::from_secs(40))
         .send()
         .await
@@ -305,15 +329,22 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
     if wx_code.is_empty() {
         return Err("微信回调缺少 code".into());
     }
-    let _ = session
+    let cb_resp = session
         .client
         .get("https://music.163.com/back/weichat")
         .query(&[("code", wx_code.as_str()), ("state", session.state.as_str())])
-        .header(USER_AGENT, UA)
-        .header(REFERER, REF)
+        .header(USER_AGENT, WX_WEB_UA)
+        .header(REFERER, WX_BROWSER_REFERER)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Upgrade-Insecure-Requests", "1")
         .send()
         .await
         .map_err(|e| format!("微信登录回调失败: {e}"))?;
+    let cb_body = cb_resp.text().await.unwrap_or_default();
     let url = url::Url::parse("https://music.163.com/").unwrap();
     let cookie_header = session
         .jar
@@ -321,11 +352,22 @@ pub async fn wx_poll(session: &WxSession) -> Result<WxPoll, String> {
         .and_then(|v| v.to_str().ok().map(|s| s.to_string()))
         .unwrap_or_default();
     let re_mu = Regex::new(r"MUSIC_U=([^;]+)").unwrap();
-    let mu = re_mu
-        .captures(&cookie_header)
-        .map(|c| c[1].to_string())
-        .ok_or_else(|| "微信回调成功但未获取到 MUSIC_U".to_string())?;
-    Ok(WxPoll { code: 803, message: "登录成功".into(), cookie: Some(session_cookie(&mu)) })
+    if let Some(c) = re_mu.captures(&cookie_header) {
+        let mu = c[1].to_string();
+        return Ok(WxPoll { code: 803, message: "登录成功".into(), cookie: Some(session_cookie(&mu)) });
+    }
+    // Surface NetEase's actual risk-control / callback error instead of a generic message.
+    // Use terminal code 800 so the frontend stops polling the consumed QR code.
+    if let Some(raw) = cb_body.split("var _data=").nth(1).and_then(|s| s.split(";try{").next()) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+            let code = v["code"].as_i64().unwrap_or(0);
+            let msg = v["message"].as_str().unwrap_or("");
+            if !msg.is_empty() {
+                return Ok(WxPoll { code: 800, message: format!("网易云微信登录失败（{code}）：{msg}"), cookie: None });
+            }
+        }
+    }
+    Ok(WxPoll { code: 800, message: "微信回调成功但未获取到 MUSIC_U".into(), cookie: None })
 }
 
 // ==================== Phone / Email login ====================
