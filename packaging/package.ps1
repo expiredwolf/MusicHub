@@ -66,6 +66,25 @@ if (-not (Test-Path $wvInstaller)) {
 }
 Copy-Item $wvInstaller (Join-Path $stage "MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
 
+# FFmpeg (static build) used to probe, transcode and verify downloaded audio.
+# Cached locally at packaging\cache\ffmpeg.exe (gitignored); downloaded on demand.
+$ffmpegCache = Join-Path $cache "ffmpeg.exe"
+if (-not (Test-Path $ffmpegCache)) {
+    $ffmpegZip = Join-Path $cache "ffmpeg-release-essentials.zip"
+    if (-not (Test-Path $ffmpegZip)) {
+        curl.exe -sL "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -o $ffmpegZip
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download FFmpeg" }
+    }
+    $ffExtract = Join-Path $cache "ffmpeg-extract"
+    if (Test-Path $ffExtract) { Remove-Item -Recurse -Force $ffExtract }
+    Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $ffExtract -Force
+    $found = Get-ChildItem -LiteralPath $ffExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+    if (-not $found) { throw "ffmpeg.exe not found in FFmpeg archive" }
+    Copy-Item -LiteralPath $found.FullName -Destination $ffmpegCache -Force
+    Remove-Item -Recurse -Force $ffExtract
+}
+Copy-Item -LiteralPath $ffmpegCache -Destination (Join-Path $stage "ffmpeg.exe") -Force
+
 # Launcher bat (ASCII content, Chinese file name)
 $bat = @'
 @echo off
@@ -98,6 +117,7 @@ MusicHub $versionDisplay 独立运行版（Windows 8.1 x64 / Windows 10 x64 / Wi
 
 本目录包含：
   MusicHub.exe                                主程序
+  ffmpeg.exe                                  音频探测 / 转码 / 校验工具（下载标准化）
   WebView2Loader.dll                          WebView2 加载组件
   musichub_prng.dll                           Windows 8/8.1 随机数兼容组件
   api-ms-win-crt-*.dll / ucrtbase.dll         应用本地通用 C 运行库（UCRT 10.0.19041.789）
@@ -114,6 +134,11 @@ MusicHub $versionDisplay 独立运行版（Windows 8.1 x64 / Windows 10 x64 / Wi
   4. 默认下载目录：系统「音乐」文件夹下的 Music_Hub\Netease_Download 与 Music_Hub\QQ_Music_Download
      （安装时自动创建；设置页点击下载目录文本框可直接选择文件夹，设置修改后自动保存；
        也可在设置页或已下载任务中点击「打开」/「打开文件夹」直接查看）。
+  5. 下载歌曲会自动整理为强兼容标准输出：非标准音频由同目录 ffmpeg.exe 自动转码，
+     重新写入标准元数据、JPEG 500×500 或以下封面与歌词（可全局选择不保存翻译 / 保留经典翻译），
+     并通过完整解码与标签校验后才会输出文件。
+  6. 本目录中的 ffmpeg.exe 来自 FFmpeg 官方推荐的 Windows 构建（https://www.gyan.dev/ffmpeg/builds/ ，
+     GPLv3 许可，源码见 https://ffmpeg.org/download.html ），仅用于音频转码与校验。
 
 兼容性摘要：
   * 最低支持 64 位 Windows 8.1（NT 6.3），并兼容 Windows 10 / 11。

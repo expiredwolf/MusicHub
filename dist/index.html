@@ -35,7 +35,7 @@
         <div class="mini-name" id="sidebarName">未登录</div>
         <button class="btn btn-primary btn-sm btn-with-icon" id="sidebarLoginBtn"><morph-icon data-icon="qr-code" data-size="14" data-stroke="1.9"></morph-icon><span>扫码登录</span></button>
       </div>
-      <div class="version" id="appVersion">v1.0.41 · 重要信息使用 Windows DPAPI 加密存储</div>
+      <div class="version" id="appVersion">v1.0.42 · 重要信息使用 Windows DPAPI 加密存储</div>
     </div>
   </aside>
 
@@ -198,9 +198,26 @@
         </div>
       </div>
       <div class="settings-autosave-row"><span class="muted small" data-i18n="所有更改都会自动保存">所有更改都会自动保存</span><span class="login-status ok settings-autosave-status" id="settingsStatus"></span></div>
+      <div class="panel settings-lyrics">
+        <div class="section-head compact"><div><h2 data-i18n="歌词设置">歌词设置</h2><p class="muted" data-i18n="歌词设置对网易云音乐与 QQ 音乐统一生效">歌词设置对网易云音乐与 QQ 音乐统一生效</p></div></div>
+        <div class="settings-lyrics-body">
+          <div class="settings-lyrics-checks">
+            <label class="check"><input type="checkbox" id="setLyricsSidecar"><span data-i18n="保存歌词文件（.lrc）">保存歌词文件（.lrc）</span></label>
+            <label class="check"><input type="checkbox" id="setLyricsEmbed"><span data-i18n="内嵌歌词到音频文件">内嵌歌词到音频文件</span></label>
+          </div>
+          <div class="settings-lyrics-trans">
+            <label class="field-label" for="setLyricsTranslation" data-i18n="歌词翻译">歌词翻译</label>
+            <select id="setLyricsTranslation" class="select settings-lyrics-select">
+              <option value="none" data-i18n="不保存翻译">不保存翻译</option>
+              <option value="keep" data-i18n="保留经典翻译">保留经典翻译</option>
+            </select>
+            <span class="field-hint" data-i18n="保留经典翻译：保留服务器提供的原文与翻译（双语分行）；不保存翻译：仅生成原文并剥离翻译内容。两种模式都会自动剔除非法字符。">保留经典翻译：保留服务器提供的原文与翻译（双语分行）；不保存翻译：仅生成原文并剥离翻译内容。两种模式都会自动剔除非法字符。</span>
+          </div>
+        </div>
+      </div>
       <div class="two-col">
         <div class="panel">
-          <div class="section-head compact"><div><h2 data-i18n="网易云音乐">网易云音乐</h2><p class="muted" data-i18n="下载最高音质、元数据、歌词与目录">下载最高音质、元数据、歌词与目录</p></div></div>
+          <div class="section-head compact"><div><h2 data-i18n="网易云音乐">网易云音乐</h2><p class="muted" data-i18n="下载最高音质、元数据与目录">下载最高音质、元数据与目录</p></div></div>
           <div class="form-grid single">
             <label><span data-i18n="下载最高音质">下载最高音质</span>
               <select id="setNeQuality" class="select">
@@ -217,8 +234,6 @@
             </label>
             <div class="check-group">
               <label class="check"><input type="checkbox" id="setNeMeta"><span data-i18n="写入元数据与封面">写入元数据与封面</span></label>
-              <label class="check"><input type="checkbox" id="setNeLyrics"><span data-i18n="保存歌词文件（.lrc）">保存歌词文件（.lrc）</span></label>
-              <label class="check"><input type="checkbox" id="setNeEmbedLyrics"><span data-i18n="内嵌歌词到音频文件">内嵌歌词到音频文件</span></label>
             </div>
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
@@ -243,7 +258,7 @@
           </div>
         </div>
         <div class="panel">
-          <div class="section-head compact"><div><h2 data-i18n="QQ 音乐">QQ 音乐</h2><p class="muted" data-i18n="下载最高音质、元数据、歌词与目录">下载最高音质、元数据、歌词与目录</p></div></div>
+          <div class="section-head compact"><div><h2 data-i18n="QQ 音乐">QQ 音乐</h2><p class="muted" data-i18n="下载最高音质、元数据与目录">下载最高音质、元数据与目录</p></div></div>
           <div class="form-grid single">
             <label><span data-i18n="下载最高音质">下载最高音质</span>
               <select id="setQqQuality" class="select">
@@ -261,8 +276,6 @@
             </label>
             <div class="check-group">
               <label class="check"><input type="checkbox" id="setQqMeta"><span data-i18n="写入元数据与封面">写入元数据与封面</span></label>
-              <label class="check"><input type="checkbox" id="setQqLyrics"><span data-i18n="保存歌词文件（.lrc）">保存歌词文件（.lrc）</span></label>
-              <label class="check"><input type="checkbox" id="setQqEmbedLyrics"><span data-i18n="内嵌歌词到音频文件">内嵌歌词到音频文件</span></label>
             </div>
             <label><span data-i18n="下载目录">下载目录</span>
               <div class="input-with-btn">
@@ -291,7 +304,7 @@
         <div class="song-meta" id="settingsNote"></div>
       </div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.41</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.42</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 

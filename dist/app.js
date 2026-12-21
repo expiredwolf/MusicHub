@@ -200,7 +200,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.41');
+  const display = formatAppVersion(v || '1.0.42');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -209,7 +209,7 @@ async function loadAppVersion() {
 }
 
 // ==================== Language / localization ====================
-const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。';
+const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。歌词设置（.lrc、内嵌歌词、翻译模式）对两个平台统一生效。下载完成后会自动整理为强兼容标准输出：MP3 使用 ID3v2.3 标签，封面统一转为 JPEG 500×500 或以下，非标准音频自动转码，重新写入标准元数据（剔除非法字符）并通过完整解码与标签校验后才会输出文件。';
 function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
   root.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
@@ -240,7 +240,7 @@ function viewMetaFor(view) {
     case 'library': return [tr('我的音乐'), tr('我喜欢的音乐与我的歌单')];
     case 'downloads': return [tr('下载'), tr('实时显示下载进度与已下载歌曲')];
     case 'account': return [tr('账号'), tr('网易云音乐与 QQ 音乐账号信息')];
-    case 'settings': return [tr('设置'), tr('分平台配置下载音质、元数据、歌词、命名与保存目录')];
+    case 'settings': return [tr('设置'), tr('配置下载音质、标准输出、全局歌词与保存目录')];
     default: return [tr('发现'), tr('网易云音乐与 QQ 音乐推荐内容')];
   }
 }
@@ -1705,8 +1705,9 @@ async function runDownloadTask(task) {
     task.received = task.size || task.received; task.total = task.size || task.total;
     task.label = res.label || res.quality || res.level || '';
     task.warning = res.warning || ''; task.degraded = !!res.degraded;
+    task.transcoded = !!res.transcoded; task.format = res.format || '';
     task.path = res.path || ''; task.completedAt = Date.now(); task.history = false;
-    task.msg = `${trQuality(task.label)}${task.degraded ? tr('（已自动降级）') : ''} · ${fmtBytes(task.size)}${task.warning ? ' · ' + task.warning : ''}`;
+    task.msg = `${trQuality(task.label)}${task.degraded ? tr('（已自动降级）') : ''}${task.transcoded ? tr(' · 已转码为标准格式') : ''} · ${fmtBytes(task.size)}${task.warning ? ' · ' + task.warning : ''}`;
     persistDownloadHistory();
     showDownloadDoneToast(task, res, !!task.batchId);
     result = { ok: true, res };
@@ -2228,14 +2229,13 @@ function renderSettings() {
   const set = (id, v) => { const el = $(id); if (!el) return; if (el.type === 'checkbox') el.checked = !!v; else el.value = v || ''; };
   set('setNeQuality', s.netease_quality || 'lossless');
   set('setNeMeta', s.netease_metadata ?? true);
-  set('setNeLyrics', s.netease_lyrics ?? true);
-  set('setNeEmbedLyrics', s.netease_embed_lyrics ?? true);
   set('setNeDir', s.netease_dir || dirs.ne || '');
   set('setNeNaming', s.netease_naming || NAMING_DEFAULT);
   set('setQqQuality', s.qq_quality || 'AI00');
   set('setQqMeta', s.qq_metadata ?? true);
-  set('setQqLyrics', s.qq_lyrics ?? true);
-  set('setQqEmbedLyrics', s.qq_embed_lyrics ?? true);
+  set('setLyricsSidecar', s.lyrics_sidecar !== false);
+  set('setLyricsEmbed', s.lyrics_embed !== false);
+  set('setLyricsTranslation', s.lyrics_translation === 'none' ? 'none' : 'keep');
   set('setQqDir', s.qq_dir || dirs.qq || '');
   set('setQqNaming', s.qq_naming || NAMING_DEFAULT);
   set('setLanguage', state.language || s.language || 'zh');
@@ -2257,8 +2257,10 @@ function collectSettingsFromDom() {
   const cur = state.settings || {};
   return Object.assign({}, cur, {
     netease_quality: $('setNeQuality').value, qq_quality: $('setQqQuality').value,
-    netease_metadata: $('setNeMeta').checked, netease_lyrics: $('setNeLyrics').checked, netease_embed_lyrics: $('setNeEmbedLyrics').checked,
-    qq_metadata: $('setQqMeta').checked, qq_lyrics: $('setQqLyrics').checked, qq_embed_lyrics: $('setQqEmbedLyrics').checked,
+    netease_metadata: $('setNeMeta').checked, qq_metadata: $('setQqMeta').checked,
+    lyrics_sidecar: $('setLyricsSidecar') ? $('setLyricsSidecar').checked : (cur.lyrics_sidecar !== false),
+    lyrics_embed: $('setLyricsEmbed') ? $('setLyricsEmbed').checked : (cur.lyrics_embed !== false),
+    lyrics_translation: $('setLyricsTranslation') ? ($('setLyricsTranslation').value === 'none' ? 'none' : 'keep') : (cur.lyrics_translation === 'none' ? 'none' : 'keep'),
     netease_dir: $('setNeDir').value.trim(), qq_dir: $('setQqDir').value.trim(),
     netease_naming: $('setNeNaming').value.trim() || NAMING_DEFAULT, qq_naming: $('setQqNaming').value.trim() || NAMING_DEFAULT,
     language: $('setLanguage') ? $('setLanguage').value : (cur.language || state.language || 'zh'),
@@ -4532,7 +4534,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   // on a touch tap (and keep them hidden until hover with a mouse).
   document.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, { capture: true, passive: true });
   // Settings auto-save (no explicit save button anymore).
-  ['setNeQuality', 'setQqQuality', 'setNeMeta', 'setNeLyrics', 'setNeEmbedLyrics', 'setQqMeta', 'setQqLyrics', 'setQqEmbedLyrics', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
+  ['setNeQuality', 'setQqQuality', 'setNeMeta', 'setQqMeta', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
     const el = $(id);
     if (!el) return;
     el.addEventListener('change', () => autoSaveSettings(true));

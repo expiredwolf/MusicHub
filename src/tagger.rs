@@ -6,6 +6,11 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
 use lofty::tag::{ItemKey, Tag, TagType};
 
+pub const COVER_MAX_SIDE: u32 = 500;
+pub const DEFAULT_TITLE: &str = "未知歌曲";
+pub const DEFAULT_ARTIST: &str = "未知艺术家";
+pub const DEFAULT_ALBUM: &str = "未知专辑";
+
 pub struct SongMeta {
     pub title: String,
     pub artist: String,
@@ -19,33 +24,82 @@ fn is_vorbis(ext: &str) -> bool {
     matches!(ext, "flac" | "ogg" | "opus")
 }
 
-/// Verify that a downloaded file is a readable audio container before it is
-/// published as a finished download (and before metadata is written).
-pub fn validate_audio(path: &Path) -> Result<(), String> {
-    lofty::read_from_path(path)
-        .map(|_| ())
-        .map_err(|e| format!("音频文件校验失败: {e}"))
+/// Characters that are illegal in metadata / lyrics / tag values:
+/// C0 controls (except `\n`), DEL, C1 controls, zero-width / directional
+/// formatting characters, BOM, U+FFFD and Unicode noncharacters.
+pub fn is_illegal_char(c: char) -> bool {
+    let u = c as u32;
+    (u < 0x20 && c != '\n')
+        || u == 0x7F
+        || (0x80..=0x9F).contains(&u)
+        || matches!(u, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF | 0xFFFD)
+        || (0xFDD0..=0xFDEF).contains(&u)
+        || (u & 0xFFFE) == 0xFFFE
 }
 
-/// Ensure a cover image is a JPEG of exactly `size` × `size`.
+pub fn has_illegal_chars(s: &str) -> bool {
+    s.chars().any(is_illegal_char)
+}
+
+/// Sanitise a single-line metadata value: tabs / newlines / line separators
+/// become a single space, illegal characters are removed and whitespace is
+/// normalised.
+pub fn sanitize_meta_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for c in input.chars() {
+        let is_break = c == '\n' || c == '\r' || c == '\t' || c == '\u{2028}' || c == '\u{2029}';
+        if is_break || c == ' ' {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_illegal_char(c) {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+fn non_empty(value: String, fallback: &str) -> String {
+    if value.trim().is_empty() { fallback.to_string() } else { value }
+}
+
+/// Ensure a cover image is a square JPEG with side length ≤ `max_size`
+/// (the download standard is JPEG 500×500 or smaller).
 ///
-/// Downloads cap embedded covers at 500×500 JPEG.  If the fetched image is a
-/// different format (PNG/WebP/GIF), a different size, or non-square, decode it,
-/// center-crop to a square, resize with Lanczos3 and re-encode as JPEG.
-pub fn ensure_cover_jpeg(bytes: &[u8], size: u32, quality: u8) -> Result<Vec<u8>, String> {
-    if bytes.is_empty() { return Err("封面内容为空".into()); }
-    // Fast path: already a JPEG with the exact requested dimensions.
+/// A JPEG that is already square and ≤ `max_size` passes through unchanged.
+/// Any other image (PNG/WebP/GIF, non-square, or larger than `max_size`) is
+/// center-cropped to a square, downscaled when needed (never upscaled) and
+/// re-encoded as JPEG.
+pub fn ensure_cover_jpeg(bytes: &[u8], max_size: u32, quality: u8) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("封面内容为空".into());
+    }
+    let max_size = max_size.max(1);
     if bytes.starts_with(&[0xFF, 0xD8]) {
         if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
-            if let Ok((w, h)) = reader.into_dimensions() {
-                if w == size && h == size { return Ok(bytes.to_vec()); }
+            if reader.format() == Some(image::ImageFormat::Jpeg) {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    if w == h && w >= 1 && w <= max_size {
+                        return Ok(bytes.to_vec());
+                    }
+                }
             }
         }
     }
     let img = image::load_from_memory(bytes).map_err(|e| format!("封面解码失败: {e}"))?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
-    if w == 0 || h == 0 { return Err("封面尺寸无效".into()); }
+    if w == 0 || h == 0 {
+        return Err("封面尺寸无效".into());
+    }
     let side = w.min(h);
     let ox = (w - side) / 2;
     let oy = (h - side) / 2;
@@ -60,57 +114,33 @@ pub fn ensure_cover_jpeg(bytes: &[u8], size: u32, quality: u8) -> Result<Vec<u8>
             square.put_pixel(x, y, image::Rgb([blend(p[0]), blend(p[1]), blend(p[2])]));
         }
     }
-    let resized = image::imageops::resize(&square, size, size, image::imageops::FilterType::Lanczos3);
+    let target = side.min(max_size);
+    let resized = if target != side {
+        image::imageops::resize(&square, target, target, image::imageops::FilterType::Lanczos3)
+    } else {
+        square
+    };
     let mut out = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(40, 100));
     encoder.encode_image(&resized).map_err(|e| format!("封面转码失败: {e}"))?;
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cover_is_converted_to_exact_jpeg() {
-        // Non-square PNG with alpha -> 500×500 JPEG.
-        let mut png = Vec::new();
-        let img = image::RgbaImage::from_fn(640, 360, |x, y| {
-            image::Rgba([(x % 256) as u8, (y % 256) as u8, 120, if x < 80 { 128 } else { 255 }])
-        });
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let jpeg = ensure_cover_jpeg(&png, 500, 88).unwrap();
-        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
-        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
-            .with_guessed_format().unwrap().into_dimensions().unwrap();
-        assert_eq!((w, h), (500, 500));
-
-        // A 500×500 JPEG passes through unchanged.
-        let same = ensure_cover_jpeg(&jpeg, 500, 88).unwrap();
-        assert_eq!(same, jpeg);
-
-        // Oversized JPEG is resized to 500×500.
-        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(800, 800, |x, y| {
-            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
-        }));
-        let mut big_jpg = Vec::new();
-        big.write_to(&mut std::io::Cursor::new(&mut big_jpg), image::ImageFormat::Jpeg).unwrap();
-        let converted = ensure_cover_jpeg(&big_jpg, 500, 88).unwrap();
-        let (w2, h2) = image::ImageReader::new(std::io::Cursor::new(&converted))
-            .with_guessed_format().unwrap().into_dimensions().unwrap();
-        assert_eq!((w2, h2), (500, 500));
+/// True when `bytes` is a square JPEG no larger than `max_size` × `max_size`.
+pub fn is_valid_cover_jpeg(bytes: &[u8], max_size: u32) -> bool {
+    if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return false;
     }
-}
-
-pub fn write_metadata(
-    path: &Path,
-    meta: &SongMeta,
-    cover: Option<&[u8]>,
-    lyrics: Option<&str>,
-) -> Result<(), String> {
-    write_tags(path, meta, cover, lyrics, true)
+    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    if reader.format() != Some(image::ImageFormat::Jpeg) {
+        return false;
+    }
+    match reader.into_dimensions() {
+        Ok((w, h)) => w == h && w >= 1 && w <= max_size,
+        Err(_) => false,
+    }
 }
 
 fn primary_tag_type_for_ext(ext: &str) -> TagType {
@@ -121,6 +151,17 @@ fn primary_tag_type_for_ext(ext: &str) -> TagType {
     } else {
         TagType::Id3v2
     }
+}
+
+/// Standard tag-writing options: MP3 uses ID3v2.3 (UTF-16 text, the most widely
+/// supported version on older players / car stereos) and every write removes
+/// other stray tag types (ID3v1, APE, Lyrics3 …) to keep the file clean.
+fn write_options_for(ext: &str) -> WriteOptions {
+    let mut opts = WriteOptions::new().remove_others(true);
+    if ext == "mp3" {
+        opts = opts.use_id3v23(true);
+    }
+    opts
 }
 
 /// Remove every existing tag (including tags that came with the source file).
@@ -135,9 +176,21 @@ pub fn strip_all_tags(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Write tags to a downloaded audio file.  When `write_meta` is false (the
-/// user disabled "写入元数据与封面"), all existing tags and covers are stripped
-/// first so the result contains no metadata; only embedded lyrics (if
+pub fn write_metadata(
+    path: &Path,
+    meta: &SongMeta,
+    cover: Option<&[u8]>,
+    lyrics: Option<&str>,
+) -> Result<(), String> {
+    write_tags(path, meta, cover, lyrics, true)
+}
+
+/// Write standard tags to a processed audio file.
+///
+/// All existing tags are removed first and a fresh standard tag is created
+/// (ID3v2.3 for MP3, Vorbis Comments for FLAC, iTunes ilst for M4A).  Metadata
+/// text is sanitised (no control / illegal characters).  When `write_meta` is
+/// false (the user disabled "写入元数据与封面"), only embedded lyrics (if
 /// requested) are written.
 pub fn write_tags(
     path: &Path,
@@ -151,65 +204,273 @@ pub fn write_tags(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if !write_meta {
-        strip_all_tags(path)?;
-        let text = lyrics.unwrap_or("").trim();
-        if text.is_empty() { return Ok(()); }
-        let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
-        tagged.insert_tag(Tag::new(primary_tag_type_for_ext(&ext)));
-        let tag = tagged
-            .primary_tag_mut()
-            .ok_or_else(|| "无法创建音频标签".to_string())?;
-        tag.insert_text(ItemKey::Lyrics, text.to_string());
-        tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
-        return tagged
-            .save_to_path(path, WriteOptions::default())
-            .map_err(|e| format!("写入标签失败: {e}"));
-    }
+    let opts = write_options_for(&ext);
+    let lyrics_clean = lyrics
+        .map(crate::lyrics::sanitize_lrc_text)
+        .filter(|t| !t.trim().is_empty());
 
-    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
-    if tagged.primary_tag().is_none() {
-        tagged.insert_tag(Tag::new(primary_tag_type_for_ext(&ext)));
+    // Start from a clean slate so no non-standard frames from the source survive.
+    strip_all_tags(path)?;
+    // Metadata disabled and no lyrics to embed → leave the file completely tag-free.
+    if !write_meta && lyrics_clean.is_none() {
+        return Ok(());
     }
+    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
+    tagged.insert_tag(Tag::new(primary_tag_type_for_ext(&ext)));
     let tag = tagged
         .primary_tag_mut()
         .ok_or_else(|| "无法创建音频标签".to_string())?;
 
-    tag.set_title(meta.title.clone());
-    tag.set_artist(meta.artist.clone());
-    tag.set_album(meta.album.clone());
-    if let Some(year) = meta.year {
-        tag.insert_text(ItemKey::Year, year.to_string());
-    }
-    if let Some(track) = meta.track {
-        tag.set_track(track);
-    }
-    if let Some(disc) = meta.disc {
-        tag.set_disk(disc);
-    }
-    tag.insert_text(ItemKey::AlbumArtist, meta.artist.clone());
-    tag.insert_text(ItemKey::Comment, "Downloaded with MusicHub".to_string());
-    // Replace existing front cover with the new one.
-    tag.remove_picture_type(PictureType::CoverFront);
-    if let Some(bytes) = cover {
-        if !bytes.is_empty() {
-            let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) { MimeType::Png } else { MimeType::Jpeg };
-            let pic = Picture::unchecked(bytes.to_vec())
-                .pic_type(PictureType::CoverFront)
-                .mime_type(mime)
-                .description("Cover")
-                .build();
-            tag.push_picture(pic);
+    if write_meta {
+        let title = non_empty(sanitize_meta_text(&meta.title), DEFAULT_TITLE);
+        let artist = non_empty(sanitize_meta_text(&meta.artist), DEFAULT_ARTIST);
+        let album = non_empty(sanitize_meta_text(&meta.album), DEFAULT_ALBUM);
+        tag.set_title(title);
+        tag.set_artist(artist.clone());
+        tag.set_album(album);
+        if let Some(year) = meta.year {
+            if (1000..=9999).contains(&year) {
+                // RecordingDate maps to ID3v2 TDRC → written as TYER in ID3v2.3,
+                // and to DATE / ©day for Vorbis Comments / MP4.
+                tag.insert_text(ItemKey::RecordingDate, year.to_string());
+            }
+        }
+        if let Some(track) = meta.track {
+            if track > 0 {
+                tag.set_track(track);
+            }
+        }
+        if let Some(disc) = meta.disc {
+            if disc > 0 {
+                tag.set_disk(disc);
+            }
+        }
+        tag.insert_text(ItemKey::AlbumArtist, artist);
+        tag.insert_text(ItemKey::Comment, "Downloaded with MusicHub".to_string());
+        tag.remove_picture_type(PictureType::CoverFront);
+        if let Some(bytes) = cover {
+            if is_valid_cover_jpeg(bytes, COVER_MAX_SIDE) {
+                let pic = Picture::unchecked(bytes.to_vec())
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Jpeg)
+                    .description("Cover")
+                    .build();
+                tag.push_picture(pic);
+            }
         }
     }
-    if let Some(text) = lyrics {
-        if !text.trim().is_empty() {
-            tag.insert_text(ItemKey::Lyrics, text.to_string());
-            tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
-        }
+    if let Some(text) = lyrics_clean {
+        // Vorbis / MP4 use `Lyrics`; ID3v2 maps `UnsyncLyrics` to the standard USLT frame.
+        tag.insert_text(ItemKey::Lyrics, text.clone());
+        tag.insert_text(ItemKey::UnsyncLyrics, text);
     }
 
     tagged
-        .save_to_path(path, WriteOptions::default())
+        .save_to_path(path, opts)
         .map_err(|e| format!("写入标签失败: {e}"))
+}
+
+/// Re-read the finished file and verify that the tags/cover/lyrics meet the
+/// download standards before the file is published.
+pub fn verify_tags(
+    path: &Path,
+    expected_title: &str,
+    expect_cover: bool,
+    expect_lyrics: bool,
+) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    // Nothing was expected to be written (metadata off + no embedded lyrics).
+    if expected_title.is_empty() && !expect_cover && !expect_lyrics {
+        return Ok(());
+    }
+    // MP3 must carry a standard ID3v2.3 tag (UTF-16) at the start of the file.
+    if ext == "mp3" {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("无法读取输出文件: {e}"))?;
+        let mut head = [0u8; 10];
+        f.read_exact(&mut head).map_err(|_| "MP3 缺少 ID3v2 标签".to_string())?;
+        if &head[0..3] != b"ID3" || head[3] != 3 {
+            return Err(format!(
+                "MP3 标签不是标准 ID3v2.3（header {:02X} {:02X} {:02X} v2.{}.{}）",
+                head[0], head[1], head[2], head[3], head[4]
+            ));
+        }
+    }
+    let tagged = lofty::read_from_path(path).map_err(|e| format!("标签回读失败: {e}"))?;
+    let tag = tagged.primary_tag().ok_or_else(|| "输出文件缺少标准标签".to_string())?;
+    let expect_type = primary_tag_type_for_ext(&ext);
+    if tag.tag_type() != expect_type {
+        return Err(format!(
+            "标签类型不符合标准（实际 {:?}，期望 {:?}）",
+            tag.tag_type(),
+            expect_type
+        ));
+    }
+    for item in tag.items() {
+        if let Some(text) = item.value().text() {
+            if has_illegal_chars(text) {
+                return Err(format!("标签包含非法字符（{:?}）", item.key()));
+            }
+        }
+    }
+    if !expected_title.is_empty() {
+        let want = non_empty(sanitize_meta_text(expected_title), DEFAULT_TITLE);
+        let got = tag.title().map(|c| c.to_string()).unwrap_or_default();
+        if got != want {
+            return Err(format!("标题标签校验失败（期望“{want}”，实际“{got}”）"));
+        }
+        if tag.artist().map(|c| c.to_string()).unwrap_or_default().trim().is_empty() {
+            return Err("艺术家标签为空".into());
+        }
+        if tag.album().map(|c| c.to_string()).unwrap_or_default().trim().is_empty() {
+            return Err("专辑标签为空".into());
+        }
+    }
+    if expect_cover {
+        let pics = tag.pictures();
+        let front = pics
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or_else(|| pics.first());
+        let Some(pic) = front else {
+            return Err("缺少内嵌封面".into());
+        };
+        if !matches!(pic.mime_type(), Some(MimeType::Jpeg)) {
+            return Err("封面不是 JPEG 格式".into());
+        }
+        if !is_valid_cover_jpeg(pic.data(), COVER_MAX_SIDE) {
+            return Err("封面不符合 JPEG 500×500 或以下标准".into());
+        }
+    }
+    if expect_lyrics {
+        let lyr = tag
+            .get_string(ItemKey::UnsyncLyrics)
+            .or_else(|| tag.get_string(ItemKey::Lyrics))
+            .unwrap_or("");
+        if lyr.trim().is_empty() {
+            return Err("内嵌歌词校验失败：未找到歌词".into());
+        }
+        if has_illegal_chars(lyr) {
+            return Err("内嵌歌词包含非法字符".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_is_converted_to_square_jpeg_at_most_500() {
+        // Non-square PNG with alpha → square JPEG no larger than the short side.
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_fn(640, 360, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 120, if x < 80 { 128 } else { 255 }])
+        });
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let jpeg = ensure_cover_jpeg(&png, 500, 88).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
+            .with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert_eq!((w, h), (360, 360));
+        assert!(is_valid_cover_jpeg(&jpeg, 500));
+
+        // A small square JPEG (≤ 500) passes through unchanged (never upscaled).
+        let mut small_jpg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(300, 300, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        }))
+        .write_to(&mut std::io::Cursor::new(&mut small_jpg), image::ImageFormat::Jpeg).unwrap();
+        let same = ensure_cover_jpeg(&small_jpg, 500, 88).unwrap();
+        assert_eq!(same, small_jpg);
+
+        // Oversized JPEG is resized to 500×500.
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(800, 800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        }));
+        let mut big_jpg = Vec::new();
+        big.write_to(&mut std::io::Cursor::new(&mut big_jpg), image::ImageFormat::Jpeg).unwrap();
+        let converted = ensure_cover_jpeg(&big_jpg, 500, 88).unwrap();
+        let (w2, h2) = image::ImageReader::new(std::io::Cursor::new(&converted))
+            .with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert_eq!((w2, h2), (500, 500));
+        assert!(converted.len() < big_jpg.len() + 200_000);
+    }
+
+    #[test]
+    fn writes_and_verifies_standard_tags_for_all_formats() {
+        let Ok(ffmpeg) = crate::media::ffmpeg_path() else {
+            eprintln!("ffmpeg not available, skipping tag integration test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("musichub-tag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 800×600 PNG cover must become a square JPEG no larger than 500×500.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 80])
+        }))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let cover = ensure_cover_jpeg(&png, COVER_MAX_SIDE, 88).unwrap();
+        assert!(is_valid_cover_jpeg(&cover, COVER_MAX_SIDE));
+        let lyrics = "[00:01.00]Hello\u{0001} World\n[00:02.00]你好\u{0000}\u{200B}世界";
+        let cases: [(&str, &[&str]); 3] = [
+            ("t.mp3", &["-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2"]),
+            ("t.flac", &["-c:a", "flac", "-ar", "44100", "-ac", "2", "-sample_fmt", "s16"]),
+            ("t.m4a", &["-c:a", "aac", "-b:a", "256k", "-ar", "44100", "-ac", "2"]),
+        ];
+        for (name, codec_args) in cases {
+            let path = dir.join(name);
+            let mut args: Vec<std::ffi::OsString> = vec![
+                "-y".into(), "-hide_banner".into(), "-nostdin".into(), "-loglevel".into(), "error".into(),
+                "-f".into(), "lavfi".into(), "-i".into(), "sine=frequency=440:duration=0.6".into(),
+            ];
+            args.extend(codec_args.iter().map(std::ffi::OsString::from));
+            args.push(path.as_os_str().to_os_string());
+            let st = std::process::Command::new(&ffmpeg).args(&args).status().unwrap();
+            assert!(st.success(), "failed to generate {name}");
+            let meta = SongMeta {
+                title: "周杰伦\u{0000} 晴天\u{0007}".into(),
+                artist: "周杰伦 / 方文山\u{200B}".into(),
+                album: "叶惠美\u{FEFF}".into(),
+                year: Some(2003), track: Some(3), disc: Some(1),
+            };
+            write_tags(&path, &meta, Some(&cover), Some(lyrics), true).unwrap();
+            verify_tags(&path, &meta.title, true, true).unwrap();
+            {
+                let tagged = lofty::read_from_path(&path).unwrap();
+                let tag = tagged.primary_tag().unwrap();
+                assert_eq!(tag.disk(), Some(1), "{name}: disc tag missing");
+                let year_txt = tag
+                    .get_string(ItemKey::RecordingDate)
+                    .or_else(|| tag.get_string(ItemKey::Year))
+                    .unwrap_or("");
+                assert_eq!(year_txt, "2003", "{name}: year tag missing");
+            }
+            // Metadata disabled: all tags stripped, only sanitised lyrics remain.
+            write_tags(&path, &meta, None, Some(lyrics), false).unwrap();
+            verify_tags(&path, "", false, true).unwrap();
+            // Metadata and embedded lyrics both disabled → tag-free file is valid.
+            write_tags(&path, &meta, None, None, false).unwrap();
+            verify_tags(&path, "", false, false).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_metadata_text() {
+        assert_eq!(sanitize_meta_text("  Hello\u{0000}\u{0007}\u{FEFF}  World\r\nNext\tLine  "), "Hello World Next Line");
+        assert_eq!(sanitize_meta_text("周杰伦\u{200B} / 方文山"), "周杰伦 / 方文山");
+        assert_eq!(sanitize_meta_text("a\u{FFFF}b\u{FFFD}c"), "abc");
+        assert!(!has_illegal_chars(&sanitize_meta_text("Title\u{0001} \u{202E}Name")));
+        assert!(has_illegal_chars("bad\u{0001}"));
+    }
 }

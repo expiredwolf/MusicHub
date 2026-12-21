@@ -81,6 +81,7 @@ SOFTWARE.
 ## Packaging / runtime components
 
 - **NSIS 3.10** — zlib/libpng license — Windows installer generation.
+- **FFmpeg 8.0** (`ffmpeg.exe`, Windows x64 static build by Gyan, https://www.gyan.dev/ffmpeg/builds/ ) — GPL v3 license (because the build enables GPL components; FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project). Bundled unmodified as a separate executable for probing, transcoding and verifying downloaded audio. Corresponding source code is available at https://ffmpeg.org/download.html and https://github.com/GyanD/codexffmpeg . The file is not committed to this repository; packaging downloads/caches it under `packaging/cache/ffmpeg.exe`.
 - **Microsoft Edge WebView2 Runtime** — Microsoft proprietary redistributable, installed by the bundled offline installer when missing.
 - **Microsoft Universal CRT (UCRT)** redistributable files — used for Windows 8.1 app-local deployment in packaged builds (not committed to this repository).
 - **Microsoft Windows SDK** — Windows API metadata and headers via the `windows` crates.

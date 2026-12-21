@@ -48,7 +48,12 @@ MusicHub 是一个基于 **Rust + Tauri 2 + WebView2** 的 Windows 桌面音乐�
 - **下载**
   - 音质为「最高标准」：拉取失败或无该音质时自动逐级降级重试。
   - 音质统一显示为 `名称 位深度 采样率 格式`，例如 `Lossless 16bit 44.1kHz Flac`（用于设置页与下载结果信息）；底部播放栏与播放页的音质选择器仅显示音质名（如 `无损`、`沉浸环绕`、`臻品音质`），不显示格式与位深 / 采样率等更多信息。
-  - 分平台设置（修改即自动保存，无需手动点击保存按钮）：最高音质、写入元数据与封面、保存 `.lrc`、内嵌歌词、下载目录、命名模板（支持 `{title}` / `{artist}` 与 `%title%` / `%artist%`）。
+  - 分平台设置（修改即自动保存，无需手动点击保存按钮）：最高音质、写入元数据与封面、下载目录、命名模板（支持 `{title}` / `{artist}` 与 `%title%` / `%artist%`）。
+  - 全局歌词设置（不再区分平台，对网易云音乐与 QQ 音乐统一生效）：可独立开关「保存歌词文件（.lrc）」与「内嵌歌词到音频文件」，并提供「歌词翻译」选项——**保留经典翻译**（保留服务器提供的原文与翻译，按双语分行输出）与**不保存翻译**（只生成原文并剥离内联 / 独立翻译内容）；两种模式都会剔除非法字符（控制字符、零宽字符、BOM、Unicode 非字符等）。
+  - 标准元数据：下载完成后先清除源文件自带的全部旧标签，再按格式写入标准标签——MP3 使用 ID3v2.3（UTF-16 文本，老旧播放器 / 车机兼容性最好），FLAC 使用 Vorbis Comments，M4A 使用 iTunes ilst；标题、艺术家、专辑、专辑艺术家、年份、音轨 / 碟号与注释等文本会剔除所有非法字符并规范空白（空值回退为「未知歌曲 / 未知艺术家 / 未知专辑」）；内嵌封面统一为正方形 JPEG 且边长不超过 500 像素（非 JPEG、非正方形或大于 500 时自动居中裁剪、缩小并转码，不会放大）。
+  - 音频强兼容输出与自动转码：符合标准的音频直接保留——MP3（MPEG-1 Layer III，44.1 / 48 kHz，单 / 双声道，≤320 kbps）、FLAC（44.1 / 48 kHz，16 / 24 bit，单 / 双声道）、M4A（AAC-LC，44.1 / 48 kHz，≤320 kbps，单 / 双声道）；不符合标准的音频自动调用 FFmpeg 转码：无损源（FLAC / ALAC / PCM 等）转为 FLAC（≤48 kHz、≤24 bit、立体声；16 bit 保持 16 bit，其余输出 24 bit，96 / 192 kHz 重采样到 48 kHz；22050 Hz 等非标准采样率重采样到 44.1 kHz），其它来源（OGG / Opus / AV3A / NAC / 杜比 / DTS 等）转为 MP3 CBR 320 kbps、44.1 kHz、立体声。
+  - 校验后才会输出：下载的音频经转码 / 标签写入生成完整文件后，先由 FFmpeg 重新探测容器、编码、采样率、声道数、位深与码率并执行完整解码校验（`-xerror` 全量解码无任何错误），再回读校验标签类型（MP3 文件头须为标准 ID3v2.3）、标题 / 艺术家 / 专辑、内嵌封面（JPEG 且边长 ≤500）与内嵌歌词；全部通过后才重命名为最终文件名输出，任何一项失败都会删除临时文件并报错，不会把不合规文件留在下载目录。
+  - FFmpeg 工具链随安装包与独立运行版一并提供：安装目录（及独立运行版文件夹）内的 `ffmpeg.exe` 负责音频探测、转码与校验，卸载时随 MusicHub 本体一并移除。
   - 下载目录选择：点击设置页的下载目录文本框会直接弹出 Windows 资源管理器文件夹选择窗口，选中后立即生效并自动保存；右侧「打开」可在资源管理器中查看目录，「默认」恢复为系统「音乐」文件夹下的默认目录。
   - 批量下载「自动编号」：设置项默认关闭；开启后批量下载会按列表顺序把文件命名为 `000 歌曲标题`、`001 歌曲标题`…（专辑、艺术家详情、歌单、我喜欢的音乐等批量下载均生效）。
   - 取消勾选「写入元数据与封面」时，会移除源文件自带的标签与封面，确保成品不含标题 / 艺术家 / 专辑 / 封面 / 注释等元数据；若仍勾选「内嵌歌词」，则仅写入歌词标签；勾选「保存歌词文件」时仍生成独立 `.lrc`。上述操作不改变音频流本身。
@@ -132,6 +137,7 @@ cargo run
 - `redist/ucrt/x64`、`cache/`、`nsis/` 为本地打包依赖与缓存，不提交到仓库：
   - `packaging/redist/ucrt/x64/`：Microsoft 可再分发 UCRT 文件（`ucrtbase.dll` 与 `api-ms-win-crt-*.dll`）。
   - `packaging/cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe`：WebView2 离线安装程序。
+  - `packaging/cache/ffmpeg.exe`：FFmpeg 8.0 Windows x64 静态构建（GPLv3，https://www.gyan.dev/ffmpeg/builds/ ），随完整版、Lite 安装包与独立运行版一起分发到程序目录；缺失时打包脚本会尝试从 gyan.dev 下载 essentials 构建并提取 `ffmpeg.exe`。
   - `packaging/nsis/nsis-3.10/`：NSIS 3.10 解压目录。
 
 打包需要 PATH 中可用的 `gcc`、`python` 与上述本地依赖。版本号以 `Cargo.toml` 为唯一来源，显示格式为 `v x.x.xx`，安装包文件名、Windows 版本资源与卸载信息会自动同步。
@@ -180,6 +186,7 @@ MusicHub/
 - **Morphicons**（MIT，https://www.morphicons.com/ ）— 图标形变与 `snappy` 弹簧动画。
 - **qrcode、rand、regex、chrono、aes、md-5、base64、hex、num-bigint、num-traits、flate2、futures-util、embed-resource** 等 Rust 生态 crate。
 - **NSIS** — Windows 安装包制作工具。
+- **FFmpeg**（GPLv3，Windows x64 静态构建 by Gyan）— 下载音频的探测、转码与完整性校验；作为独立 `ffmpeg.exe` 随安装包分发，完整第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **Microsoft Edge WebView2 Runtime / Universal CRT** — Windows WebView2 运行时与通用 C 运行库。
 - **NeteaseCloudMusicApi、QQMusicApi（luren-dc / jsososo 等）、simple-music、whatsqqmusic 文档** — 仅作为公开协议与接口行为研究参考，未包含其源代码。
 - **网易云音乐、QQ 音乐** — 平台接口、曲库与内容版权归各平台及其权利人所有；本项目不附带、不存储、不分发任何音乐、封面或歌词内容。

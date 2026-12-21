@@ -213,7 +213,7 @@ Section "MusicHub" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "DisplayIcon" "$INSTDIR\${EXENAME},0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "URLInfoAbout" "https://github.com/expiredwolf/MusicHub"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "EstimatedSize" 9500
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "EstimatedSize" 230000
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicHub" "NoModify" 1
@@ -252,6 +252,7 @@ Section "Uninstall"
   Delete "$DESKTOP\MusicHub.lnk"
   Delete "$SMPROGRAMS\MusicHub.lnk"
   Delete "$INSTDIR\MusicHub.exe"
+  Delete "$INSTDIR\ffmpeg.exe"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\musichub_prng.dll"
   Delete "$INSTDIR\api-ms-win-crt-*.dll"

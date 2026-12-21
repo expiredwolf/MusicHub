@@ -268,9 +268,96 @@ pub fn format_bilingual_lrc(orig: &str, trans: &str) -> String {
     out.join("\n")
 }
 
+/// Remove inline translations such as `Hello (翻译：你好)` and return only the
+/// original lyric text (used by the "不保存翻译" download option).
+pub fn format_original_only_lrc(orig: &str) -> String {
+    let tag_re = Regex::new(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]").unwrap();
+    let inline_re = Regex::new(
+        r"(?s)^(.*?)\s*[\(（\[【]\s*(?:翻译|翻譯|译文|譯文|translation)\s*[：:]\s*(.*)[\)）\]】]\s*$",
+    ).unwrap();
+    let mut out: Vec<String> = Vec::new();
+    for line in orig.lines() {
+        let raw = line.trim_end_matches('\r');
+        let (prefix, rest, times) = strip_leading_times(raw, &tag_re);
+        if times.is_empty() {
+            out.push(raw.to_string());
+            continue;
+        }
+        let (clean_text, _inline_trans) = split_inline_translation(rest, &inline_re);
+        out.push(format!("{prefix}{clean_text}"));
+    }
+    out.join("\n")
+}
+
+/// Strip illegal control / zero-width characters from lyric text while keeping
+/// line breaks.  `\r\n` / `\r` are normalised to `\n`, tabs become spaces.
+pub fn sanitize_lrc_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if c == '\n' {
+            out.push('\n');
+            continue;
+        }
+        if c == '\t' {
+            out.push(' ');
+            continue;
+        }
+        if crate::tagger::is_illegal_char(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    let cleaned: Vec<&str> = out.split('\n').map(|l| l.trim_end()).collect();
+    let mut s = cleaned.join("\n");
+    while s.ends_with('\n') {
+        s.pop();
+    }
+    s.trim_start_matches('\n').to_string()
+}
+
+/// Format downloaded lyrics for `.lrc` files and embedded lyric tags.
+/// `keep_translation == false` ("不保存翻译") outputs original text only and
+/// strips inline translations; `true` ("保留经典翻译") keeps the server's
+/// original + translation as bilingual lines.  Illegal characters are always
+/// removed in both modes.
+pub fn format_download_lyrics(orig: &str, trans: &str, keep_translation: bool) -> String {
+    let merged = if keep_translation {
+        format_bilingual_lrc(orig, trans)
+    } else {
+        format_original_only_lrc(orig)
+    };
+    sanitize_lrc_text(&merged)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_bilingual_lrc;
+    use super::{format_bilingual_lrc, format_download_lyrics, format_original_only_lrc, sanitize_lrc_text};
+
+    #[test]
+    fn original_only_strips_inline_and_external_translations() {
+        let orig = "[ti:Song]\n[00:01.91]Hello (翻译：你好)\n[00:04.20]World（翻译: 世界）\n[00:06.00]Plain";
+        let trans = "[00:01.91]你好\n[00:04.20]世界\n[00:06.00]普通";
+        assert_eq!(
+            format_original_only_lrc(orig),
+            "[ti:Song]\n[00:01.91]Hello\n[00:04.20]World\n[00:06.00]Plain"
+        );
+        assert_eq!(
+            format_download_lyrics(orig, trans, false),
+            "[ti:Song]\n[00:01.91]Hello\n[00:04.20]World\n[00:06.00]Plain"
+        );
+        // "保留经典翻译" keeps the server translation as bilingual lines.
+        let kept = format_download_lyrics("[00:01.91]Hello (翻译：你好)\n[00:04.20]World", "[00:04.20]世界", true);
+        assert_eq!(kept, "[00:01.91]Hello\n[00:01.91]你好\n[00:04.20]World\n[00:04.20]世界");
+    }
+
+    #[test]
+    fn lyrics_are_sanitized() {
+        let dirty = "\u{FEFF}[00:01.00]Hello\u{0000}\u{0007} World\u{200B}\r\n[00:02.00]第二行\t结尾\u{FFFF}\r\n\r\n";
+        assert_eq!(sanitize_lrc_text(dirty), "[00:01.00]Hello World\n[00:02.00]第二行 结尾");
+        let formatted = format_download_lyrics("[00:01.00]A\u{0001}B\n[00:02.00]C", "[00:01.00]甲\u{0002}乙", true);
+        assert_eq!(formatted, "[00:01.00]AB\n[00:01.00]甲乙\n[00:02.00]C");
+    }
 
     #[test]
     fn splits_inline_netease_translation() {
