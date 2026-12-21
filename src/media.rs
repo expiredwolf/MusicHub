@@ -1,14 +1,26 @@
-//! FFmpeg integration: probe downloaded audio, standardise (strong-compatibility)
-//! output and verify the finished file before it is published.
+//! FFmpeg integration: probe downloaded audio, normalise to compatibility-mode
+//! output without lowering quality, and verify the finished file before it is
+//! published.
 //!
-//! Strong-compatibility targets (for old MP3 players, car stereos, TVs …):
-//!   * MP3 : MPEG-1 Layer III, 44.1 / 48 kHz, mono or stereo, ≤ 320 kbps
-//!           (ID3v2.3 tags are written later by `tagger`)
-//!   * FLAC: 44.1 / 48 kHz, 16 or 24 bit, mono or stereo
-//!   * M4A : AAC-LC in MP4, 44.1 / 48 kHz, mono or stereo, ≤ 320 kbps
-//! Anything else is transcoded:
-//!   * lossless sources (FLAC/ALAC/PCM/…) → FLAC ≤ 48 kHz / ≤ 24 bit / stereo
-//!   * all other sources                   → MP3 CBR 320 kbps / 44.1 kHz / stereo
+//! Compatibility-mode targets (standard tags are written later by `tagger`):
+//!   * FLAC: any FLAC stream.  Already-FLAC files are kept untouched; other
+//!           lossless sources are converted to FLAC preserving sample rate,
+//!           bit depth and channel count.
+//!   * MP3 : MPEG-1 Layer III, mono / stereo.  Already-compatible MP3 files
+//!           keep their audio stream untouched; other MP3 / compressed sources
+//!           are encoded as MPEG-1 Layer III at the source sample rate, channel
+//!           count and nearest standard CBR bitrate (never forced to 320 kbps
+//!           or 44.1 kHz).
+//!   * M4A : AAC in MP4 / M4A — kept untouched.
+//!
+//! Other lossy sources (Vorbis, Opus, E-AC-3, DTS, …) that MPEG-1 Layer III
+//! cannot represent without lowering quality (more than 2 channels, a sample
+//! rate outside 32 / 44.1 / 48 kHz, or a bitrate above 320 kbps) are decoded to
+//! lossless FLAC at the original sample rate and channel count instead.  Ogg
+//! Vorbis streams with more than 8 channels (e.g. 7.1.4 spatial audio) cannot
+//! fit in FLAC / MP3 / M4A; those keep their original Ogg Vorbis audio stream
+//! untouched and only receive standard Vorbis Comments tags, so no channel is
+//! dropped or downmixed.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -16,6 +28,9 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+const MP3_BITRATES_KBPS: [u64; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MPEG1_SAMPLE_RATES: [u32; 3] = [32_000, 44_100, 48_000];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioInfo {
@@ -30,42 +45,62 @@ pub struct AudioInfo {
 }
 
 impl AudioInfo {
-    pub fn is_strong_compatible(&self) -> bool {
-        let sr_ok = matches!(self.sample_rate, 44_100 | 48_000);
-        let ch_ok = self.channels == 1 || self.channels == 2;
-        let br_ok = |br: u64| br == 0 || br <= 321_000;
-        match self.codec.as_str() {
-            "mp3" => self.container == "mp3" && sr_ok && ch_ok && br_ok(self.bit_rate),
-            "flac" => self.container == "flac" && sr_ok && ch_ok && matches!(self.bits_per_sample, 16 | 24),
-            "aac" => {
-                self.container.contains("mp4")
-                    && self.profile.eq_ignore_ascii_case("LC")
-                    && sr_ok
-                    && ch_ok
-                    && br_ok(self.bit_rate)
-            }
-            _ => false,
-        }
+    pub fn is_lossless_codec(&self) -> bool {
+        matches!(
+            self.codec.as_str(),
+            "flac" | "alac" | "wavpack" | "ape" | "tta" | "tak" | "mlp" | "truehd"
+        ) || self.codec.starts_with("pcm_")
     }
 
-    pub fn compliant_ext(&self) -> Option<&'static str> {
-        if !self.is_strong_compatible() {
-            return None;
-        }
+    /// A container / codec combination that compatibility mode keeps as-is
+    /// (the MP3 MPEG-1 Layer III header is verified separately on the file).
+    pub fn compatible_ext(&self) -> Option<&'static str> {
         match self.codec.as_str() {
-            "mp3" => Some("mp3"),
-            "flac" => Some("flac"),
-            "aac" => Some("m4a"),
+            "mp3"
+                if self.container == "mp3"
+                    && MPEG1_SAMPLE_RATES.contains(&self.sample_rate)
+                    && matches!(self.channels, 1 | 2) =>
+            {
+                Some("mp3")
+            }
+            "flac" if self.container == "flac" => Some("flac"),
+            "aac" if self.container.contains("mp4") => Some("m4a"),
+            // Beyond FLAC's 8-channel limit: keep the Ogg Vorbis stream untouched
+            // (Vorbis Comments is one of the standard tag types) instead of downmixing.
+            "vorbis" if self.container == "ogg" && self.channels > 8 => Some("ogg"),
             _ => None,
         }
     }
 
+    pub fn is_compatible(&self) -> bool {
+        self.compatible_ext().is_some()
+    }
+
+    /// True when a lossy source can be converted to MPEG-1 Layer III without
+    /// lowering its bitrate, sample rate or channel count.
+    fn can_use_mp3_target(&self) -> bool {
+        matches!(self.channels, 1 | 2)
+            && MPEG1_SAMPLE_RATES.contains(&self.sample_rate)
+            && self.bit_rate > 0
+            && self.bit_rate <= 321_000
+    }
+
     pub fn target_format(&self) -> TargetFormat {
-        let lossless = matches!(
-            self.codec.as_str(),
-            "flac" | "alac" | "wavpack" | "ape" | "tta" | "tak" | "mlp" | "truehd"
-        ) || self.codec.starts_with("pcm_");
-        if lossless { TargetFormat::Flac } else { TargetFormat::Mp3 }
+        if self.is_lossless_codec() {
+            TargetFormat::Flac
+        } else if self.codec == "mp3" {
+            if matches!(self.channels, 1 | 2) {
+                TargetFormat::Mp3
+            } else {
+                // Multi-channel MP3 cannot be represented by MPEG-1 Layer III;
+                // keep every channel losslessly instead of downmixing.
+                TargetFormat::Flac
+            }
+        } else if self.can_use_mp3_target() {
+            TargetFormat::Mp3
+        } else {
+            TargetFormat::Flac
+        }
     }
 }
 
@@ -73,6 +108,44 @@ impl AudioInfo {
 pub enum TargetFormat {
     Mp3,
     Flac,
+}
+
+/// Nearest standard MPEG-1 Layer III CBR bitrate (kbps) for a source bitrate.
+pub fn mp3_bitrate_kbps_from_rate(bit_rate: u64) -> u32 {
+    if bit_rate == 0 {
+        return 192;
+    }
+    let kbps = ((bit_rate + 500) / 1000) as i64;
+    MP3_BITRATES_KBPS
+        .iter()
+        .min_by_key(|b| ((**b as i64) - kbps).abs())
+        .copied()
+        .unwrap_or(192) as u32
+}
+
+/// MPEG-1 Layer III sample rate: keep 32 / 44.1 / 48 kHz untouched, otherwise
+/// map to the nearest MPEG-1 rate (48 kHz above, 32 kHz below).
+pub fn mp3_target_sample_rate(sample_rate: u32) -> u32 {
+    match sample_rate {
+        32_000 | 44_100 | 48_000 => sample_rate,
+        0 => 44_100,
+        sr if sr > 48_000 => 48_000,
+        _ => 32_000,
+    }
+}
+
+/// Target FLAC bit depth: keep 16-bit sources at 16-bit and everything else
+/// (24-bit, 32-bit, lossy decoded float) at 24-bit (the FLAC encoder maximum).
+pub fn flac_target_bits(info: &AudioInfo) -> u32 {
+    if info.is_lossless_codec() && info.bits_per_sample == 16 {
+        16
+    } else {
+        24
+    }
+}
+
+fn mp3_channels(info: &AudioInfo) -> u32 {
+    if info.channels == 1 { 1 } else { 2 }
 }
 
 impl TargetFormat {
@@ -85,24 +158,37 @@ impl TargetFormat {
 
     pub fn ffmpeg_args(self, info: &AudioInfo) -> Vec<OsString> {
         match self {
-            TargetFormat::Mp3 => [
-                "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2",
-                "-id3v2_version", "3", "-write_xing", "1", "-write_id3v1", "0", "-f", "mp3",
-            ]
-            .iter()
-            .map(OsString::from)
-            .collect(),
+            TargetFormat::Mp3 => {
+                let sr = mp3_target_sample_rate(info.sample_rate);
+                let kbps = mp3_bitrate_kbps_from_rate(info.bit_rate);
+                let ch = mp3_channels(info);
+                [
+                    "-c:a".to_string(),
+                    "libmp3lame".to_string(),
+                    "-b:a".to_string(),
+                    format!("{kbps}k"),
+                    "-ar".to_string(),
+                    sr.to_string(),
+                    "-ac".to_string(),
+                    ch.to_string(),
+                    "-id3v2_version".to_string(),
+                    "3".to_string(),
+                    "-write_xing".to_string(),
+                    "1".to_string(),
+                    "-write_id3v1".to_string(),
+                    "0".to_string(),
+                    "-f".to_string(),
+                    "mp3".to_string(),
+                ]
+                .iter()
+                .map(OsString::from)
+                .collect()
+            }
             TargetFormat::Flac => {
-                let sr = if matches!(info.sample_rate, 44_100 | 48_000) {
-                    info.sample_rate
-                } else if info.sample_rate > 48_000 {
-                    48_000
-                } else {
-                    44_100
-                };
-                let bits = if info.bits_per_sample == 16 { 16 } else { 24 };
+                let bits = flac_target_bits(info);
+                // No -ar / -ac: preserve the source sample rate and channel layout.
                 let mut args: Vec<OsString> = [
-                    "-c:a", "flac", "-compression_level", "5", "-ar", &sr.to_string(), "-ac", "2",
+                    "-c:a", "flac", "-compression_level", "5",
                 ]
                 .iter()
                 .map(OsString::from)
@@ -226,9 +312,13 @@ fn parse_channels(token: &str) -> u32 {
         "quad" => 4,
         _ => {
             let main = t.split_whitespace().next().unwrap_or("");
-            if let Some((a, b)) = main.split_once('.') {
-                if let (Ok(x), Ok(y)) = (a.parse::<u32>(), b.parse::<u32>()) {
-                    return x.saturating_add(y);
+            // Channel layouts such as "5.1", "7.1.4", "5.1.2" → sum each component.
+            if main.contains('.') && main.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                let parts: Option<Vec<u32>> = main.split('.').map(|p| p.parse::<u32>().ok()).collect();
+                if let Some(parts) = parts {
+                    if parts.len() >= 2 {
+                        return parts.into_iter().fold(0u32, |a, b| a.saturating_add(b));
+                    }
                 }
             }
             if let Ok(n) = main.parse::<u32>() {
@@ -344,8 +434,71 @@ pub fn parse_probe_text(text: &str) -> Option<AudioInfo> {
     })
 }
 
-/// Transcode a non-compliant source into the strong-compatibility target format
-/// and verify the transcoded output before returning.
+/// True when the file starts with (after an optional ID3v2 tag) a valid
+/// MPEG-1 Layer III frame header.  Two consecutive matching frames are
+/// required to avoid false sync matches.
+pub fn mp3_is_mpeg1_layer3(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 10];
+    let head_len = f.read(&mut head).unwrap_or(0);
+    let mut offset = 0u64;
+    if head_len >= 10 && &head[0..3] == b"ID3" {
+        let size = ((head[6] as u64 & 0x7F) << 21)
+            | ((head[7] as u64 & 0x7F) << 14)
+            | ((head[8] as u64 & 0x7F) << 7)
+            | (head[9] as u64 & 0x7F);
+        offset = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    // A tagged MP3 may carry a large cover image + lyrics, so seek past the
+    // whole ID3v2 tag instead of assuming it fits in a fixed-size buffer.
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    buf.truncate(n);
+    let scan_limit = 8192.min(buf.len());
+    let mut i = 0usize;
+    while i + 4 <= scan_limit {
+        if let Some(frame_len) = mpeg1_layer3_frame_len(&buf[i..]) {
+            let next = i + frame_len;
+            if next + 4 <= buf.len() && mpeg1_layer3_frame_len(&buf[next..]).is_some() {
+                // Two consecutive MPEG-1 Layer III frames: not a false sync match.
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn mpeg1_layer3_frame_len(b: &[u8]) -> Option<usize> {
+    if b.len() < 4 || b[0] != 0xFF || (b[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (b[1] >> 3) & 0x03;
+    let layer = (b[1] >> 1) & 0x03;
+    let bitrate_idx = ((b[2] >> 4) & 0x0F) as usize;
+    let sr_idx = ((b[2] >> 2) & 0x03) as usize;
+    let padding = ((b[2] >> 1) & 0x01) as usize;
+    // MPEG-1 (version 11), Layer III (layer 01), valid bitrate / sample rate.
+    if version != 0b11 || layer != 0b01 || bitrate_idx == 0 || bitrate_idx >= MP3_BITRATES_KBPS.len() + 1 || sr_idx >= 3 {
+        return None;
+    }
+    let table: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    let bitrate = table[bitrate_idx];
+    let sample_rate = [44_100u32, 48_000, 32_000][sr_idx];
+    let len = (144 * bitrate as usize * 1000 / sample_rate as usize) + padding;
+    if len >= 24 { Some(len) } else { None }
+}
+
+/// Transcode a source into the compatibility-mode target format, preserving
+/// quality parameters, and verify the transcoded output before returning.
 pub fn transcode_standard(ffmpeg: &Path, src: &Path, dst: &Path, info: &AudioInfo) -> Result<(), String> {
     let target = info.target_format();
     let mut args: Vec<OsString> = Vec::new();
@@ -367,11 +520,47 @@ pub fn transcode_standard(ffmpeg: &Path, src: &Path, dst: &Path, info: &AudioInf
         return Err("音频转码失败: 未生成有效的输出文件".into());
     }
     let out_info = probe(ffmpeg, dst)?;
-    if out_info.compliant_ext() != Some(target.ext()) {
+    if out_info.compatible_ext() != Some(target.ext()) {
         return Err(format!(
-            "音频转码校验失败: 输出格式不符合标准（{} / {} Hz / {} 声道）",
+            "音频转码校验失败: 输出格式不符合兼容标准（{} / {} Hz / {} 声道）",
             out_info.codec, out_info.sample_rate, out_info.channels
         ));
+    }
+    match target {
+        TargetFormat::Mp3 => {
+            if !mp3_is_mpeg1_layer3(dst) {
+                return Err("音频转码校验失败: 输出 MP3 不是标准 MPEG-1 Layer III".into());
+            }
+            let want_sr = mp3_target_sample_rate(info.sample_rate);
+            let want_ch = mp3_channels(info);
+            let want_kbps = mp3_bitrate_kbps_from_rate(info.bit_rate);
+            if out_info.sample_rate != want_sr || out_info.channels != want_ch {
+                return Err(format!(
+                    "音频转码校验失败: MP3 未保持源参数（期望 {} Hz / {} 声道，实际 {} Hz / {} 声道）",
+                    want_sr, want_ch, out_info.sample_rate, out_info.channels
+                ));
+            }
+            let got_kbps = mp3_bitrate_kbps_from_rate(out_info.bit_rate);
+            if got_kbps != want_kbps {
+                return Err(format!(
+                    "音频转码校验失败: MP3 码率与源不一致（期望 {} kbps，实际约 {} kbps）",
+                    want_kbps, got_kbps
+                ));
+            }
+        }
+        TargetFormat::Flac => {
+            let want_bits = flac_target_bits(info);
+            if out_info.sample_rate != info.sample_rate
+                || out_info.channels != info.channels
+                || out_info.bits_per_sample != want_bits
+            {
+                return Err(format!(
+                    "音频转码校验失败: FLAC 未保持源质量参数（源 {} Hz / {} 声道 / {} bit，实际 {} Hz / {} 声道 / {} bit）",
+                    info.sample_rate, info.channels, want_bits,
+                    out_info.sample_rate, out_info.channels, out_info.bits_per_sample
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -398,7 +587,7 @@ pub fn decode_check(ffmpeg: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify that a finished file is strongly compatible and decodes cleanly.
+/// Verify that a finished file is in a compatibility-mode format and decodes cleanly.
 pub fn verify_standard_output(ffmpeg: &Path, path: &Path, expected_ext: &str) -> Result<AudioInfo, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("输出文件不可读: {e}"))?;
     if meta.len() == 0 {
@@ -408,23 +597,30 @@ pub fn verify_standard_output(ffmpeg: &Path, path: &Path, expected_ext: &str) ->
     if info.duration_secs <= 0.0 {
         return Err("输出音频时长无效".into());
     }
-    let ext = info.compliant_ext().ok_or_else(|| {
+    let ext = info.compatible_ext().ok_or_else(|| {
         format!(
-            "输出音频不符合强兼容标准（{} / {} / {} Hz / {} 声道 / {} bit）",
+            "输出音频不符合兼容格式标准（{} / {} / {} Hz / {} 声道 / {} bit）",
             info.container, info.codec, info.sample_rate, info.channels, info.bits_per_sample
         )
     })?;
     if ext != expected_ext {
         return Err(format!("输出音频格式与扩展名不一致（期望 .{expected_ext}，实际 .{ext}）"));
     }
+    if ext == "mp3" && !mp3_is_mpeg1_layer3(path) {
+        return Err("输出 MP3 不是标准 MPEG-1 Layer III 格式".into());
+    }
     decode_check(ffmpeg, path)?;
     Ok(info)
 }
 
-/// Human readable label for a transcoded standard output.
+/// Human readable label for a converted compatibility-mode output.
 pub fn standard_label(info: &AudioInfo) -> String {
     match info.codec.as_str() {
-        "mp3" => "MP3 320 16bit 44.1kHz Mp3".to_string(),
+        "mp3" => format!(
+            "MP3 {} 16bit {} Mp3",
+            mp3_bitrate_kbps_from_rate(info.bit_rate),
+            format_khz(info.sample_rate)
+        ),
         "flac" => format!(
             "Flac {}bit {}",
             if info.bits_per_sample == 16 { 16 } else { 24 },
@@ -448,12 +644,25 @@ mod tests {
     use super::*;
 
     const MP3_320: &str = "Input #0, mp3, from 't.mp3':\n  Duration: 00:04:29.00, start: 0.025057, bitrate: 326 kb/s\n  Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s, start 0.025057\n";
+    const MP3_128_48: &str = "Input #0, mp3, from 't.mp3':\n  Duration: 00:03:00.00, start: 0.025057, bitrate: 132 kb/s\n  Stream #0:0: Audio: mp3 (mp3float), 48000 Hz, stereo, fltp, 128 kb/s, start 0.025057\n";
+    const MP3_22050: &str = "Input #0, mp3, from 't.mp3':\n  Duration: 00:03:00.00, start: 0.050113, bitrate: 73 kb/s\n  Stream #0:0: Audio: mp3 (mp3float), 22050 Hz, stereo, fltp, 64 kb/s\n";
     const FLAC_16: &str = "Input #0, flac, from 't.flac':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 900 kb/s\n    Stream #0:0: Audio: flac, 44100 Hz, stereo, s16, 900 kb/s\n";
     const FLAC_192_24: &str = "Input #0, flac, from 't.flac':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 5000 kb/s\n    Stream #0:0: Audio: flac, 192000 Hz, stereo, s32 (24 bit)\n";
     const M4A_AAC: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 't.m4a':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 260 kb/s\n  Stream #0:0[0x1](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 256 kb/s (default)\n";
     const DOLBY_MP4: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 't.mp4':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 462 kb/s\n  Stream #0:0[0x1](und): Audio: eac3 (ec-3 / 0x332D6365), 44100 Hz, 5.1(side), fltp, 447 kb/s (default)\n";
-    const OGG_VORBIS: &str = "Input #0, ogg, from 't.ogg':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 160 kb/s\n  Stream #0:0: Audio: vorbis, 44100 Hz, stereo, fltp, 160 kb/s\n";
+    const OGG_VORBIS_160: &str = "Input #0, ogg, from 't.ogg':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 160 kb/s\n  Stream #0:0: Audio: vorbis, 44100 Hz, stereo, fltp, 160 kb/s\n";
+    const OGG_VORBIS_51: &str = "Input #0, ogg, from 't.ogg':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 640 kb/s\n  Stream #0:0: Audio: vorbis, 48000 Hz, 5.1(side), fltp, 640 kb/s\n";
+    const OGG_VORBIS_71_4: &str = "Input #0, ogg, from 't.ogg':\n  Duration: 00:04:29.75, start: 0.000000, bitrate: 1086 kb/s\n  Stream #0:0: Audio: vorbis, 44100 Hz, 7.1.4, fltp, 1320 kb/s\n";
     const ALAC: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 't.m4a':\n  Duration: 00:03:00.00, start: 0.000000, bitrate: 900 kb/s\n  Stream #0:0[0x1](und): Audio: alac (alac / 0x63616C61), 44100 Hz, stereo, s16p, 900 kb/s (default)\n";
+
+    fn args_string(target: TargetFormat, info: &AudioInfo) -> String {
+        target
+            .ffmpeg_args(info)
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 
     #[test]
     fn parses_ffmpeg_probe_output() {
@@ -463,68 +672,150 @@ mod tests {
         assert_eq!(mp3.sample_rate, 44100);
         assert_eq!(mp3.channels, 2);
         assert_eq!(mp3.bit_rate, 320_000);
-        assert!(mp3.is_strong_compatible());
-        assert_eq!(mp3.compliant_ext(), Some("mp3"));
+        assert_eq!(mp3.compatible_ext(), Some("mp3"));
+        assert_eq!(mp3.target_format(), TargetFormat::Mp3);
 
         let flac = parse_probe_text(FLAC_16).unwrap();
         assert_eq!(flac.codec, "flac");
         assert_eq!(flac.bits_per_sample, 16);
-        assert_eq!(flac.compliant_ext(), Some("flac"));
+        assert_eq!(flac.compatible_ext(), Some("flac"));
 
         let hi = parse_probe_text(FLAC_192_24).unwrap();
         assert_eq!((hi.sample_rate, hi.bits_per_sample), (192000, 24));
-        assert!(!hi.is_strong_compatible());
+        assert_eq!(hi.compatible_ext(), Some("flac"));
         assert_eq!(hi.target_format(), TargetFormat::Flac);
 
         let m4a = parse_probe_text(M4A_AAC).unwrap();
         assert_eq!(m4a.codec, "aac");
         assert_eq!(m4a.profile, "LC");
-        assert_eq!(m4a.compliant_ext(), Some("m4a"));
+        assert_eq!(m4a.compatible_ext(), Some("m4a"));
 
         let dolby = parse_probe_text(DOLBY_MP4).unwrap();
         assert_eq!(dolby.codec, "eac3");
         assert_eq!(dolby.channels, 6);
-        assert!(!dolby.is_strong_compatible());
-        assert_eq!(dolby.target_format(), TargetFormat::Mp3);
+        assert_eq!(dolby.compatible_ext(), None);
+        assert_eq!(dolby.target_format(), TargetFormat::Flac);
 
-        let ogg = parse_probe_text(OGG_VORBIS).unwrap();
+        let ogg = parse_probe_text(OGG_VORBIS_160).unwrap();
         assert_eq!(ogg.codec, "vorbis");
-        assert_eq!(ogg.compliant_ext(), None);
+        assert_eq!(ogg.channels, 2);
+        assert_eq!(ogg.compatible_ext(), None);
         assert_eq!(ogg.target_format(), TargetFormat::Mp3);
+
+        let spatial = parse_probe_text(OGG_VORBIS_71_4).unwrap();
+        assert_eq!(spatial.channels, 12);
+        assert_eq!(spatial.compatible_ext(), Some("ogg"));
+        assert_eq!(spatial.target_format(), TargetFormat::Flac);
+        let side = parse_probe_text(OGG_VORBIS_51).unwrap();
+        assert_eq!(side.channels, 6);
 
         let alac = parse_probe_text(ALAC).unwrap();
         assert_eq!(alac.codec, "alac");
-        assert_eq!(alac.compliant_ext(), None);
+        assert_eq!(alac.compatible_ext(), None);
         assert_eq!(alac.target_format(), TargetFormat::Flac);
     }
 
     #[test]
-    fn rejects_non_standard_mp3_and_flac() {
-        let mut low_rate = parse_probe_text(MP3_320).unwrap();
-        low_rate.sample_rate = 22050;
-        assert!(!low_rate.is_strong_compatible());
+    fn compatibility_mode_keeps_quality_parameters() {
+        // High-resolution / multichannel FLAC is already compatible and never downgraded.
+        let hi = parse_probe_text(FLAC_192_24).unwrap();
+        assert_eq!(hi.compatible_ext(), Some("flac"));
+        let mut f96 = parse_probe_text(FLAC_16).unwrap();
+        f96.sample_rate = 96000;
+        f96.channels = 1;
+        assert_eq!(f96.compatible_ext(), Some("flac"));
+        let mut f51 = parse_probe_text(FLAC_16).unwrap();
+        f51.channels = 6;
+        assert_eq!(f51.compatible_ext(), Some("flac"));
 
-        let mut aac_he = parse_probe_text(M4A_AAC).unwrap();
-        aac_he.profile = "HE-AAC".into();
-        assert!(!aac_he.is_strong_compatible());
+        // MP3 128 kbps / 48 kHz is compatible and must not be rewritten to 320 kbps / 44.1 kHz.
+        let mp3_128 = parse_probe_text(MP3_128_48).unwrap();
+        assert_eq!(mp3_128.compatible_ext(), Some("mp3"));
+        assert_eq!(mp3_128.target_format(), TargetFormat::Mp3);
 
-        let mut flac32 = parse_probe_text(FLAC_16).unwrap();
-        flac32.bits_per_sample = 32;
-        assert!(!flac32.is_strong_compatible());
+        // MPEG-2 Layer III (22050 Hz / 64 kbps): re-encode as MPEG-1 Layer III at the
+        // nearest MPEG-1 sample rate while keeping the 64 kbps bitrate.
+        let low = parse_probe_text(MP3_22050).unwrap();
+        assert_eq!(low.compatible_ext(), None);
+        assert_eq!(low.target_format(), TargetFormat::Mp3);
+        let low_args = args_string(TargetFormat::Mp3, &low);
+        assert!(low_args.contains("-b:a 64k"), "{low_args}");
+        assert!(low_args.contains("-ar 32000"), "{low_args}");
+        assert!(low_args.contains("-ac 2"), "{low_args}");
+        assert!(!low_args.contains("320k"), "{low_args}");
 
-        let mut flac96 = parse_probe_text(FLAC_16).unwrap();
-        flac96.sample_rate = 96000;
-        flac96.bits_per_sample = 24;
-        assert!(!flac96.is_strong_compatible());
-        let args = TargetFormat::Flac.ffmpeg_args(&flac96);
-        let joined = args.iter().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ");
-        assert!(joined.contains("-ar 48000"), "{joined}");
-        assert!(joined.contains("-bits_per_raw_sample 24"), "{joined}");
+        // OGG Vorbis 160 kbps / 44.1 kHz / stereo → MP3 160 kbps / 44.1 kHz / stereo.
+        let ogg = parse_probe_text(OGG_VORBIS_160).unwrap();
+        assert_eq!(ogg.target_format(), TargetFormat::Mp3);
+        let ogg_args = args_string(TargetFormat::Mp3, &ogg);
+        assert!(ogg_args.contains("-b:a 160k"), "{ogg_args}");
+        assert!(ogg_args.contains("-ar 44100"), "{ogg_args}");
+        assert!(ogg_args.contains("-ac 2"), "{ogg_args}");
+        assert!(!ogg_args.contains("320k"), "{ogg_args}");
+
+        // Mono 48 kHz / 96 kbps OGG stays mono at 48 kHz / 96 kbps.
+        let mut ogg_mono = ogg.clone();
+        ogg_mono.channels = 1;
+        ogg_mono.sample_rate = 48000;
+        ogg_mono.bit_rate = 96_000;
+        let mono_args = args_string(TargetFormat::Mp3, &ogg_mono);
+        assert!(mono_args.contains("-b:a 96k"), "{mono_args}");
+        assert!(mono_args.contains("-ar 48000"), "{mono_args}");
+        assert!(mono_args.contains("-ac 1"), "{mono_args}");
+
+        // High-bitrate stereo OGG (640 kbps) cannot fit MP3 without downgrading → FLAC capture.
+        let mut high_br = ogg.clone();
+        high_br.bit_rate = 640_000;
+        assert_eq!(high_br.target_format(), TargetFormat::Flac);
+
+        // 5.1 640 kbps OGG → FLAC preserving 48 kHz, 6 channels, 24-bit.
+        let multi = parse_probe_text(OGG_VORBIS_51).unwrap();
+        assert_eq!(multi.channels, 6);
+        assert_eq!(multi.target_format(), TargetFormat::Flac);
+        let multi_args = args_string(TargetFormat::Flac, &multi);
+        assert!(multi_args.contains("-c:a flac"), "{multi_args}");
+        assert!(multi_args.contains("-sample_fmt s32"), "{multi_args}");
+        assert!(multi_args.contains("-bits_per_raw_sample 24"), "{multi_args}");
+        assert!(!multi_args.contains("-ar"), "{multi_args}");
+        assert!(!multi_args.contains("-ac"), "{multi_args}");
+
+        // 7.1.4 (12 channels) spatial OGG exceeds FLAC's 8-channel limit → keep the
+        // original Ogg Vorbis audio stream untouched (no downmix) and only write tags.
+        let spatial = parse_probe_text(OGG_VORBIS_71_4).unwrap();
+        assert_eq!(spatial.channels, 12);
+        assert_eq!(spatial.compatible_ext(), Some("ogg"));
+        assert_eq!(spatial.bit_rate, 1_320_000);
+
+        // 5.1 Dolby E-AC-3 → lossless FLAC capture (not MP3 320 stereo).
+        let dolby = parse_probe_text(DOLBY_MP4).unwrap();
+        assert_eq!(dolby.target_format(), TargetFormat::Flac);
+        assert!(!args_string(TargetFormat::Flac, &dolby).contains("-ac"));
+
+        // 16-bit lossless sources keep 16-bit; 24-bit keep 24-bit.
+        let mut alac16 = parse_probe_text(ALAC).unwrap();
+        assert_eq!(flac_target_bits(&alac16), 16);
+        alac16.bits_per_sample = 24;
+        assert_eq!(flac_target_bits(&alac16), 24);
+
+        // AAC-LC (and HE-AAC) in MP4/M4A is already compatible.
+        let mut aac = parse_probe_text(M4A_AAC).unwrap();
+        assert_eq!(aac.compatible_ext(), Some("m4a"));
+        aac.profile = "HE-AAC".into();
+        assert_eq!(aac.compatible_ext(), Some("m4a"));
+
+        assert_eq!(mp3_target_sample_rate(22050), 32000);
+        assert_eq!(mp3_target_sample_rate(96000), 48000);
+        assert_eq!(mp3_target_sample_rate(44100), 44100);
+        assert_eq!(mp3_target_sample_rate(48000), 48000);
+        assert_eq!(mp3_bitrate_kbps_from_rate(192_000), 192);
+        assert_eq!(mp3_bitrate_kbps_from_rate(100_000), 96);
+        assert_eq!(mp3_bitrate_kbps_from_rate(447_000), 320);
+        assert_eq!(mp3_bitrate_kbps_from_rate(0), 192);
     }
 
     fn make_tone(ffmpeg: &Path, dir: &Path, name: &str, args: &[&str]) -> PathBuf {
         let out = dir.join(name);
-        let mut a: Vec<OsString> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into(), "-loglevel".into(), "error".into(), "-f".into(), "lavfi".into(), "-i".into(), "sine=frequency=440:duration=0.5".into()];
+        let mut a: Vec<OsString> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into(), "-loglevel".into(), "error".into(), "-f".into(), "lavfi".into(), "-i".into(), "sine=frequency=440:duration=0.6".into()];
         a.extend(args.iter().map(OsString::from));
         a.push(out.as_os_str().to_os_string());
         let r = run_ffmpeg(ffmpeg, &a).unwrap();
@@ -542,38 +833,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Standard MP3 320 / 44.1 kHz / stereo passes as-is.
+        // Standard MP3 320 kbps / 44.1 kHz / stereo passes as-is (MPEG-1 Layer III).
         let mp3 = make_tone(&ffmpeg, &dir, "ok.mp3", &["-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2"]);
         let info = verify_standard_output(&ffmpeg, &mp3, "mp3").expect("standard mp3 should verify");
         assert_eq!((info.codec.as_str(), info.sample_rate, info.channels), ("mp3", 44100, 2));
+        assert!(mp3_is_mpeg1_layer3(&mp3));
 
-        // 192 kHz / 24-bit FLAC is non-compliant → transcode to 48 kHz / 24-bit FLAC.
+        // 24-bit / 192 kHz FLAC is already compatible: kept untouched, never resampled.
         let hi = make_tone(&ffmpeg, &dir, "hi.flac", &["-c:a", "flac", "-ar", "192000", "-ac", "2", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
         let hi_info = probe(&ffmpeg, &hi).unwrap();
-        assert!(!hi_info.is_strong_compatible());
-        let flac_out = dir.join("std.flac");
-        transcode_standard(&ffmpeg, &hi, &flac_out, &hi_info).unwrap();
-        let fi = verify_standard_output(&ffmpeg, &flac_out, "flac").unwrap();
-        assert_eq!((fi.sample_rate, fi.bits_per_sample, fi.channels), (48000, 24, 2));
+        assert_eq!(hi_info.compatible_ext(), Some("flac"));
+        let hi_out = verify_standard_output(&ffmpeg, &hi, "flac").unwrap();
+        assert_eq!((hi_out.sample_rate, hi_out.bits_per_sample, hi_out.channels), (192000, 24, 2));
 
-        // 5.1 Dolby (E-AC-3 in MP4) is non-compliant → MP3 320 kbps CBR 44.1 kHz stereo.
-        let dolby = make_tone(&ffmpeg, &dir, "dolby.mp4", &["-c:a", "eac3", "-ac", "6", "-ar", "44100"]);
-        let d_info = probe(&ffmpeg, &dolby).unwrap();
-        assert!(!d_info.is_strong_compatible());
-        let mp3_out = dir.join("std.mp3");
-        transcode_standard(&ffmpeg, &dolby, &mp3_out, &d_info).unwrap();
-        let mi = verify_standard_output(&ffmpeg, &mp3_out, "mp3").unwrap();
-        assert_eq!((mi.codec.as_str(), mi.sample_rate, mi.channels), ("mp3", 44100, 2));
-        assert!(mi.bit_rate >= 300_000 && mi.bit_rate <= 321_000, "bitrate {}", mi.bit_rate);
-
-        // 16-bit FLAC stays 16-bit when resampled.
+        // 16-bit / 96 kHz mono FLAC is also already compatible (kept 96 kHz / 16-bit / mono).
         let f16 = make_tone(&ffmpeg, &dir, "f16.flac", &["-c:a", "flac", "-ar", "96000", "-ac", "1", "-sample_fmt", "s16"]);
         let f16_info = probe(&ffmpeg, &f16).unwrap();
-        assert!(!f16_info.is_strong_compatible());
-        let f16_out = dir.join("std16.flac");
-        transcode_standard(&ffmpeg, &f16, &f16_out, &f16_info).unwrap();
-        let fi16 = verify_standard_output(&ffmpeg, &f16_out, "flac").unwrap();
-        assert_eq!((fi16.sample_rate, fi16.bits_per_sample, fi16.channels), (48000, 16, 2));
+        assert_eq!(f16_info.compatible_ext(), Some("flac"));
+        let fi16 = verify_standard_output(&ffmpeg, &f16, "flac").unwrap();
+        assert_eq!((fi16.sample_rate, fi16.bits_per_sample, fi16.channels), (96000, 16, 1));
+
+        // 24-bit / 96 kHz ALAC → FLAC preserving 96 kHz / 24-bit / stereo.
+        let alac = make_tone(&ffmpeg, &dir, "alac96.m4a", &["-c:a", "alac", "-ar", "96000", "-ac", "2", "-sample_fmt", "s32p"]);
+        let alac_info = probe(&ffmpeg, &alac).unwrap();
+        assert_eq!(alac_info.compatible_ext(), None);
+        assert_eq!(alac_info.target_format(), TargetFormat::Flac);
+        let flac96 = dir.join("alac96.flac");
+        transcode_standard(&ffmpeg, &alac, &flac96, &alac_info).unwrap();
+        let fi96 = verify_standard_output(&ffmpeg, &flac96, "flac").unwrap();
+        assert_eq!((fi96.sample_rate, fi96.bits_per_sample, fi96.channels), (96000, 24, 2));
+
+        // OGG Vorbis 192 kbps / 44.1 kHz / stereo → MP3 192 kbps / 44.1 kHz / stereo, MPEG-1 Layer III.
+        let ogg = make_tone(&ffmpeg, &dir, "ogg192.ogg", &["-c:a", "libvorbis", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
+        let o_info = probe(&ffmpeg, &ogg).unwrap();
+        assert_eq!(o_info.compatible_ext(), None);
+        assert_eq!(o_info.target_format(), TargetFormat::Mp3);
+        let mp3_out = dir.join("ogg192.mp3");
+        transcode_standard(&ffmpeg, &ogg, &mp3_out, &o_info).unwrap();
+        let mi = verify_standard_output(&ffmpeg, &mp3_out, "mp3").unwrap();
+        assert_eq!((mi.codec.as_str(), mi.sample_rate, mi.channels), ("mp3", 44100, 2));
+        assert!(mp3_is_mpeg1_layer3(&mp3_out));
+        assert_eq!(mp3_bitrate_kbps_from_rate(mi.bit_rate), 192);
+
+        // 5.1 (640 kbps) OGG → FLAC 5.1 / 48 kHz / 24-bit, no downmix / no MP3 downgrade.
+        let ogg51 = make_tone(&ffmpeg, &dir, "ogg51.ogg", &["-c:a", "libvorbis", "-ac", "6", "-ar", "48000", "-strict", "-2"]);
+        let m_info = probe(&ffmpeg, &ogg51).unwrap();
+        assert_eq!(m_info.channels, 6);
+        assert_eq!(m_info.target_format(), TargetFormat::Flac);
+        // Lofty must be able to write standard Vorbis Comments to Ogg Vorbis too
+        // (used for >8-channel spatial Ogg files that are kept untouched).
+        let meta_ogg = crate::tagger::SongMeta {
+            title: "MultiOgg".into(), artist: "MusicHub".into(), album: "Test".into(),
+            year: Some(2026), track: Some(1), disc: Some(1),
+        };
+        crate::tagger::write_tags(&ogg51, &meta_ogg, None, None, true).unwrap();
+        crate::tagger::verify_tags(&ogg51, "MultiOgg", false, false).unwrap();
+        let flac51 = dir.join("multi51.flac");
+        transcode_standard(&ffmpeg, &ogg51, &flac51, &m_info).unwrap();
+        let fi51 = verify_standard_output(&ffmpeg, &flac51, "flac").unwrap();
+        assert_eq!((fi51.codec.as_str(), fi51.sample_rate, fi51.channels, fi51.bits_per_sample), ("flac", 48000, 6, 24));
+        // Lofty must be able to tag a multichannel / hi-res FLAC.
+        let meta = crate::tagger::SongMeta {
+            title: "Multi".into(), artist: "MusicHub".into(), album: "Test".into(),
+            year: Some(2026), track: Some(1), disc: Some(1),
+        };
+        crate::tagger::write_tags(&flac51, &meta, None, None, true).unwrap();
+        crate::tagger::verify_tags(&flac51, "Multi", false, false).unwrap();
+
+        // 5.1 Dolby (E-AC-3 in MP4, 448 kbps) → FLAC 5.1 / 48 kHz / 24-bit.
+        let dolby = make_tone(&ffmpeg, &dir, "dolby.mp4", &["-c:a", "eac3", "-ac", "6", "-ar", "48000", "-b:a", "448k"]);
+        let d_info = probe(&ffmpeg, &dolby).unwrap();
+        assert_eq!(d_info.channels, 6);
+        assert_eq!(d_info.compatible_ext(), None);
+        assert_eq!(d_info.target_format(), TargetFormat::Flac);
+        let flac_d = dir.join("dolby.flac");
+        transcode_standard(&ffmpeg, &dolby, &flac_d, &d_info).unwrap();
+        let fd = verify_standard_output(&ffmpeg, &flac_d, "flac").unwrap();
+        assert_eq!((fd.codec.as_str(), fd.sample_rate, fd.channels, fd.bits_per_sample), ("flac", 48000, 6, 24));
+
+        // MPEG-2 Layer III 22050 Hz / 64 kbps MP3 → MPEG-1 Layer III 32000 Hz / 64 kbps.
+        let low = make_tone(&ffmpeg, &dir, "low64.mp3", &["-c:a", "libmp3lame", "-b:a", "64k", "-ar", "22050", "-ac", "2"]);
+        let l_info = probe(&ffmpeg, &low).unwrap();
+        assert_eq!(l_info.sample_rate, 22050);
+        assert_eq!(l_info.compatible_ext(), None);
+        assert!(!mp3_is_mpeg1_layer3(&low));
+        assert_eq!(l_info.target_format(), TargetFormat::Mp3);
+        let low_out = dir.join("low64-mpeg1.mp3");
+        transcode_standard(&ffmpeg, &low, &low_out, &l_info).unwrap();
+        let li = verify_standard_output(&ffmpeg, &low_out, "mp3").unwrap();
+        assert!(mp3_is_mpeg1_layer3(&low_out));
+        assert_eq!((li.sample_rate, li.channels), (32000, 2));
+        assert_eq!(mp3_bitrate_kbps_from_rate(li.bit_rate), 64);
+
+        // AAC-LC M4A 192 kbps / 44.1 kHz is already compatible and kept untouched.
+        let aac = make_tone(&ffmpeg, &dir, "aac.m4a", &["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
+        let aa = probe(&ffmpeg, &aac).unwrap();
+        assert_eq!(aa.compatible_ext(), Some("m4a"));
+        let ai = verify_standard_output(&ffmpeg, &aac, "m4a").unwrap();
+        assert_eq!((ai.codec.as_str(), ai.sample_rate, ai.channels), ("aac", 44100, 2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

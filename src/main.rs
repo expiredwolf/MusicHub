@@ -2923,17 +2923,22 @@ fn temp_output_path(dir: &Path, ext: &str) -> PathBuf {
 
 /// Standardise, tag, verify and only then publish a downloaded audio file.
 ///
-/// 1. Probe the raw download with ffmpeg.  A strongly compatible file
-///    (MP3 / FLAC / AAC-LC M4A with standard parameters) is kept untouched;
-///    anything else is transcoded (lossless → FLAC ≤48 kHz/24-bit, others →
-///    MP3 320 kbps CBR 44.1 kHz stereo).
+/// 1. Probe the raw download with ffmpeg.  In compatibility mode the audio
+///    quality is never lowered: FLAC (any sample rate / bit depth / channels),
+///    MPEG-1 Layer III MP3 and AAC-in-M4A files are kept untouched; other
+///    lossless sources are converted to FLAC preserving sample rate, bit depth
+///    and channels; other compressed sources are converted to MPEG-1 Layer III
+///    MP3 preserving sample rate, channels and nearest standard CBR bitrate,
+///    or decoded to lossless FLAC when MP3 cannot represent them without
+///    lowering quality (multichannel / high-bitrate / non-MPEG-1 sample rate).
 /// 2. Strip all previous tags and write fresh standard metadata (ID3v2.3 for
 ///    MP3, Vorbis Comments for FLAC, iTunes ilst for M4A), a JPEG ≤500×500
 ///    cover and sanitised lyrics.
-/// 3. Fully verify the finished file (container/codec parameters, complete
-///    ffmpeg decode, tag/cover/lyrics read-back).  Only when every check passes
-///    is the file renamed to its final output name; otherwise the temporary
-///    output is removed so broken files never reach the download folder.
+/// 3. Fully verify the finished file (compatibility format parameters, MPEG-1
+///    Layer III header, complete ffmpeg decode, tag/cover/lyrics read-back).
+///    Only when every check passes is the file renamed to its final output
+///    name; otherwise the temporary output is removed so broken or downgraded
+///    files never reach the download folder.
 fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, String> {
     let ffmpeg = media::ffmpeg_path()?;
     let mut notes: Vec<String> = Vec::new();
@@ -2946,7 +2951,11 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
         return Err("源音频校验失败：时长无效".into());
     }
 
-    let (candidate, final_ext, transcoded): (PathBuf, String, bool) = match source_info.compliant_ext() {
+    // MP3 is only kept untouched when its frames really are MPEG-1 Layer III.
+    let compatible_ext = source_info.compatible_ext().filter(|ext| {
+        *ext != "mp3" || media::mp3_is_mpeg1_layer3(&req.part)
+    });
+    let (candidate, final_ext, transcoded): (PathBuf, String, bool) = match compatible_ext {
         Some(ext) => {
             // Move the already-compliant download to a temporary output file with the
             // proper extension: tag libraries (Lofty) detect the container by extension.

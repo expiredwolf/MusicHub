@@ -200,7 +200,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.42');
+  const display = formatAppVersion(v || '1.0.43');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -209,7 +209,7 @@ async function loadAppVersion() {
 }
 
 // ==================== Language / localization ====================
-const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。歌词设置（.lrc、内嵌歌词、翻译模式）对两个平台统一生效。下载完成后会自动整理为强兼容标准输出：MP3 使用 ID3v2.3 标签，封面统一转为 JPEG 500×500 或以下，非标准音频自动转码，重新写入标准元数据（剔除非法字符）并通过完整解码与标签校验后才会输出文件。';
+const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。歌词设置（.lrc、内嵌歌词、翻译模式）对两个平台统一生效。下载完成后会自动整理为兼容模式输出：标签按标准写入（MP3 使用 ID3v2.3，FLAC 使用 Vorbis Comments，M4A 使用 iTunes ilst），封面统一转为正方形 JPEG 500×500 或以下，文本剔除非法字符；音频数据不会降级，仅在不兼容时通过 FFmpeg 转为同质量的兼容格式（例如 FLAC 保留原始采样率 / 位深 / 声道，MP3 输出为 MPEG-1 Layer III 并保持原比特率 / 采样率），并通过完整解码与标签校验后才会输出文件。';
 function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
   root.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
@@ -1707,7 +1707,7 @@ async function runDownloadTask(task) {
     task.warning = res.warning || ''; task.degraded = !!res.degraded;
     task.transcoded = !!res.transcoded; task.format = res.format || '';
     task.path = res.path || ''; task.completedAt = Date.now(); task.history = false;
-    task.msg = `${trQuality(task.label)}${task.degraded ? tr('（已自动降级）') : ''}${task.transcoded ? tr(' · 已转码为标准格式') : ''} · ${fmtBytes(task.size)}${task.warning ? ' · ' + task.warning : ''}`;
+    task.msg = `${trQuality(task.label)}${task.degraded ? tr('（已自动降级）') : ''}${task.transcoded ? tr(' · 已转换为兼容格式') : ''} · ${fmtBytes(task.size)}${task.warning ? ' · ' + task.warning : ''}`;
     persistDownloadHistory();
     showDownloadDoneToast(task, res, !!task.batchId);
     result = { ok: true, res };

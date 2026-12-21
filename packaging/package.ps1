@@ -117,7 +117,7 @@ MusicHub $versionDisplay 独立运行版（Windows 8.1 x64 / Windows 10 x64 / Wi
 
 本目录包含：
   MusicHub.exe                                主程序
-  ffmpeg.exe                                  音频探测 / 转码 / 校验工具（下载标准化）
+  ffmpeg.exe                                  音频探测 / 兼容格式转换 / 校验工具（下载整理）
   WebView2Loader.dll                          WebView2 加载组件
   musichub_prng.dll                           Windows 8/8.1 随机数兼容组件
   api-ms-win-crt-*.dll / ucrtbase.dll         应用本地通用 C 运行库（UCRT 10.0.19041.789）
@@ -134,11 +134,12 @@ MusicHub $versionDisplay 独立运行版（Windows 8.1 x64 / Windows 10 x64 / Wi
   4. 默认下载目录：系统「音乐」文件夹下的 Music_Hub\Netease_Download 与 Music_Hub\QQ_Music_Download
      （安装时自动创建；设置页点击下载目录文本框可直接选择文件夹，设置修改后自动保存；
        也可在设置页或已下载任务中点击「打开」/「打开文件夹」直接查看）。
-  5. 下载歌曲会自动整理为强兼容标准输出：非标准音频由同目录 ffmpeg.exe 自动转码，
-     重新写入标准元数据、JPEG 500×500 或以下封面与歌词（可全局选择不保存翻译 / 保留经典翻译），
-     并通过完整解码与标签校验后才会输出文件。
+  5. 下载歌曲会自动整理为兼容模式输出：标签按标准写入，封面统一为正方形 JPEG 500×500 或以下，
+     歌词可全局选择不保存翻译 / 保留经典翻译；音频数据不会降级，仅在不兼容时由同目录 ffmpeg.exe
+     转为同质量的兼容格式（例如 FLAC 保留原始采样率 / 位深 / 声道，MP3 输出为 MPEG-1 Layer III
+     并保持原比特率 / 采样率），并通过完整解码与标签校验后才会输出文件。
   6. 本目录中的 ffmpeg.exe 来自 FFmpeg 官方推荐的 Windows 构建（https://www.gyan.dev/ffmpeg/builds/ ，
-     GPLv3 许可，源码见 https://ffmpeg.org/download.html ），仅用于音频转码与校验。
+     GPLv3 许可，源码见 https://ffmpeg.org/download.html ），仅用于音频格式转换与校验。
 
 兼容性摘要：
   * 最低支持 64 位 Windows 8.1（NT 6.3），并兼容 Windows 10 / 11。
