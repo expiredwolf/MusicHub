@@ -167,18 +167,37 @@ Section "MusicHub" SecMain
       nsExec::ExecToLog 'taskkill /F /IM MusicHub.exe'
       Pop $R8
       Sleep 300
+      ; Keep ffmpeg.exe during upgrades: move it aside so the old uninstaller
+      ; does not delete it, then restore it right after the old uninstaller exits.
+      StrCpy $R9 "0"
+      ${If} ${FileExists} "$R4\ffmpeg.exe"
+        Delete "$R4\ffmpeg.exe.upgrade"
+        ClearErrors
+        Rename "$R4\ffmpeg.exe" "$R4\ffmpeg.exe.upgrade"
+        IfErrors +2
+          StrCpy $R9 "1"
+      ${EndIf}
       ${If} ${FileExists} "$R4\Uninstall.exe"
         ExecWait '"$R4\Uninstall.exe" /S _?=$R4' $R8
         DetailPrint "旧版本卸载程序返回码: $R8"
         Sleep 300
       ${EndIf}
-      DetailPrint "旧版本卸载完成，开始安装新版本..."
+      ${If} $R9 == "1"
+        ${IfNot} ${FileExists} "$R4\ffmpeg.exe"
+          ${If} ${FileExists} "$R4\ffmpeg.exe.upgrade"
+            ClearErrors
+            Rename "$R4\ffmpeg.exe.upgrade" "$R4\ffmpeg.exe"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      DetailPrint "旧版本卸载完成（已保留 ffmpeg.exe），开始安装新版本..."
     ${EndIf}
   ${EndIf}
 
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${STAGE}\*.*"
+  Delete "$INSTDIR\ffmpeg.exe.upgrade"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
 !if ${INCLUDE_RUNTIME} == 1

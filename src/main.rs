@@ -1202,6 +1202,7 @@ fn format_name(typ: &str) -> String {
 
 fn netease_quality_name(q: &str) -> &'static str {
     match q {
+        "default" => "默认",
         "standard" => "标准",
         "exhigh" => "极高",
         "lossless" => "无损",
@@ -1218,7 +1219,7 @@ fn netease_default_sr(q: &str) -> u32 {
     match q {
         "standard" | "exhigh" | "lossless" => 44100,
         "hires" | "jyeffect" | "sky" => 96000,
-        "jymaster" => 192000,
+        "jymaster" | "default" => 192000,
         "dolby" => 48000,
         _ => 44100,
     }
@@ -1250,6 +1251,7 @@ fn netease_quality_display(q: &str, sr_hz: u32, typ: &str) -> String {
 
 fn qq_quality_meta(code: &str) -> (&'static str, u32, u32, &'static str) {
     match code {
+        "default" => ("默认", 24, 192000, "flac"),
         "AI00" => ("臻品母带", 24, 192000, "flac"),
         "Q000" => ("臻品音质", 24, 48000, "flac"),
         "Q001" => ("臻品全景声 5.1", 24, 48000, "flac"),
@@ -1279,15 +1281,30 @@ fn qq_quality_display(code: &str) -> String {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Settings {
+    /// "default" (默认 / 最高质量，服务器下发为准) or a platform quality tier.
     netease_quality: String,
     qq_quality: String,
-    netease_metadata: bool,
-    qq_metadata: bool,
-    // Global lyrics settings (shared by NetEase Cloud Music and QQ Music).
+    /// Global metadata toggle (title/artist/album/cover).  Independent from lyrics.
+    metadata_write: bool,
+    /// High-quality cover: fetch highest resolution and write a standard JPEG
+    /// without the 500×500 cap.  Requires metadata_write.
+    hq_cover: bool,
+    /// Cover side limit when hq_cover is off: 500 (default) or 300 (device preset);
+    /// 0 means presets request no cover at all.
+    cover_limit: u32,
+    /// "original" | "stereo" (≤ 2 ch) | "mono"
+    channels: String,
+    /// Global lyrics settings (shared by NetEase Cloud Music and QQ Music).
     lyrics_sidecar: bool,
     lyrics_embed: bool,
-    /// "keep" = 保留经典翻译 (bilingual server translation) | "none" = 不保存翻译 (original only)
+    /// "classic" (server format) | "standard" (bilingual standard) | "none" (original only)
     lyrics_translation: String,
+    /// Last applied device preset: "default" | "mp3" | "pen"
+    device_preset: String,
+    /// "system" | "dark" | "light"
+    theme: String,
+    /// One-time migration revision (2 = v1.0.44 quality defaults applied).
+    quality_rev: u32,
     netease_dir: String,
     qq_dir: String,
     netease_naming: String,
@@ -1305,13 +1322,18 @@ fn default_naming() -> String { "{title} - {artist}".into() }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            netease_quality: "lossless".into(),
-            qq_quality: "AI00".into(),
-            netease_metadata: true,
-            qq_metadata: true,
+            netease_quality: "default".into(),
+            qq_quality: "default".into(),
+            metadata_write: true,
+            hq_cover: false,
+            cover_limit: tagger::COVER_MAX_SIDE,
+            channels: "original".into(),
             lyrics_sidecar: true,
-            lyrics_embed: true,
-            lyrics_translation: "keep".into(),
+            lyrics_embed: false,
+            lyrics_translation: "none".into(),
+            device_preset: "default".into(),
+            theme: "system".into(),
+            quality_rev: 2,
             netease_dir: default_netease_dir(),
             qq_dir: default_qq_dir(),
             netease_naming: default_naming(),
@@ -1326,12 +1348,26 @@ impl Default for Settings {
     }
 }
 
-fn settings_path() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("MusicHub")
-        .join("settings.json")
+const NE_QUALITY_VALUES: &[&str] = &[
+    "default", "standard", "exhigh", "lossless", "hires", "jyeffect", "sky", "jymaster", "dolby",
+];
+const QQ_QUALITY_VALUES: &[&str] = &[
+    "default", "AI00", "Q000", "Q001", "Q003", "DT03", "D004", "TL01", "F000",
+    "O801", "O800", "O600", "O400", "M800", "M500", "C600", "C400", "C200",
+];
+
+fn validate_settings(s: &mut Settings) -> bool {
+    let mut changed = false;
+    if !NE_QUALITY_VALUES.contains(&s.netease_quality.as_str()) { s.netease_quality = "default".into(); changed = true; }
+    if !QQ_QUALITY_VALUES.contains(&s.qq_quality.as_str()) { s.qq_quality = "default".into(); changed = true; }
+    if !matches!(s.channels.as_str(), "original" | "stereo" | "mono") { s.channels = "original".into(); changed = true; }
+    if !matches!(s.lyrics_translation.as_str(), "classic" | "standard" | "none") { s.lyrics_translation = "none".into(); changed = true; }
+    if !matches!(s.theme.as_str(), "system" | "dark" | "light") { s.theme = "system".into(); changed = true; }
+    if !matches!(s.device_preset.as_str(), "default" | "mp3" | "pen") { s.device_preset = "default".into(); changed = true; }
+    if !matches!(s.cover_limit, 0 | 300 | 500) { s.cover_limit = tagger::COVER_MAX_SIDE; changed = true; }
+    if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
+    if s.quality_rev < 2 { s.quality_rev = 2; changed = true; }
+    changed
 }
 
 fn load_settings() -> Settings {
@@ -1340,31 +1376,62 @@ fn load_settings() -> Settings {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|mut v| {
             if let Some(o) = v.as_object_mut() {
-                // One-time migration: per-platform lyric toggles became global
-                // "lyrics_sidecar" / "lyrics_embed" settings; translation mode is new.
                 let flag = |o: &serde_json::Map<String, Value>, key: &str| o.get(key).and_then(|x| x.as_bool());
+                let combined = |a: Option<bool>, b: Option<bool>, default: bool| match (a, b) {
+                    (Some(x), Some(y)) => x || y,
+                    (Some(x), None) => x,
+                    (None, Some(y)) => y,
+                    (None, None) => default,
+                };
+                // One-time migration: per-platform lyric toggles became global.
                 if !o.contains_key("lyrics_sidecar") {
-                    let val = flag(o, "netease_lyrics").unwrap_or(true) || flag(o, "qq_lyrics").unwrap_or(true);
+                    let val = combined(flag(o, "netease_lyrics"), flag(o, "qq_lyrics"), true);
                     o.insert("lyrics_sidecar".into(), json!(val));
                     changed = true;
                 }
                 if !o.contains_key("lyrics_embed") {
-                    let val = flag(o, "netease_embed_lyrics").unwrap_or(true) || flag(o, "qq_embed_lyrics").unwrap_or(true);
+                    let val = combined(flag(o, "netease_embed_lyrics"), flag(o, "qq_embed_lyrics"), false);
                     o.insert("lyrics_embed".into(), json!(val));
                     changed = true;
                 }
                 if !o.contains_key("lyrics_translation") {
-                    o.insert("lyrics_translation".into(), json!("keep"));
+                    o.insert("lyrics_translation".into(), json!("none"));
+                    changed = true;
+                } else {
+                    let old = o.get("lyrics_translation").and_then(|x| x.as_str()).unwrap_or("none").to_string();
+                    let mapped = match old.as_str() {
+                        "keep" => "standard",
+                        "classic" | "standard" | "none" => old.as_str(),
+                        _ => "none",
+                    };
+                    if mapped != old { o.insert("lyrics_translation".into(), json!(mapped)); changed = true; }
+                }
+                // Global metadata toggle (replaces per-platform metadata flags).
+                if !o.contains_key("metadata_write") {
+                    let val = combined(flag(o, "netease_metadata"), flag(o, "qq_metadata"), true);
+                    o.insert("metadata_write".into(), json!(val));
                     changed = true;
                 }
+                if o.remove("netease_metadata").is_some() { changed = true; }
+                if o.remove("qq_metadata").is_some() { changed = true; }
+                // One-time reset: all saved quality choices become the default option.
+                let rev = o.get("quality_rev").and_then(|x| x.as_u64()).unwrap_or(1);
+                if rev < 2 {
+                    o.insert("netease_quality".into(), json!("default"));
+                    o.insert("qq_quality".into(), json!("default"));
+                    o.insert("quality_rev".into(), json!(2));
+                    changed = true;
+                }
+                if !o.contains_key("hq_cover") { o.insert("hq_cover".into(), json!(false)); changed = true; }
+                if !o.contains_key("cover_limit") { o.insert("cover_limit".into(), json!(tagger::COVER_MAX_SIDE)); changed = true; }
+                if !o.contains_key("channels") { o.insert("channels".into(), json!("original")); changed = true; }
+                if !o.contains_key("device_preset") { o.insert("device_preset".into(), json!("default")); changed = true; }
+                if !o.contains_key("theme") { o.insert("theme".into(), json!("system")); changed = true; }
             }
             serde_json::from_value::<Settings>(v).ok()
         })
         .unwrap_or_default();
-    if !matches!(s.lyrics_translation.as_str(), "keep" | "none") {
-        s.lyrics_translation = "keep".into();
-        changed = true;
-    }
+    if validate_settings(&mut s) { changed = true; }
     // Migrate old default folders to the new Music_Hub defaults under the
     // real Windows Music known folder. Custom paths chosen by the user are
     // preserved.
@@ -1384,7 +1451,6 @@ fn load_settings() -> Settings {
     if s.qq_last_valid_dir.trim().is_empty() || old_qq_dirs.iter().any(|d| same_dir(&s.qq_last_valid_dir, d)) {
         if s.qq_last_valid_dir != new_qq { s.qq_last_valid_dir = new_qq; changed = true; }
     }
-    if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
     if changed { let _ = persist_settings(&s); }
     s
 }
@@ -1393,6 +1459,14 @@ fn persist_settings(s: &Settings) -> Result<(), String> {
     let p = settings_path();
     if let Some(parent) = p.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     std::fs::write(&p, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn settings_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MusicHub")
+        .join("settings.json")
 }
 
 #[tauri::command]
@@ -1427,8 +1501,7 @@ fn save_settings(mut settings: Settings) -> Result<Settings, String> {
     if settings.netease_naming.trim().is_empty() { settings.netease_naming = default_naming(); }
     if settings.qq_naming.trim().is_empty() { settings.qq_naming = default_naming(); }
     if settings.language != "en" { settings.language = "zh".into(); }
-    if !matches!(settings.coverflow_lyrics.as_str(), "auto" | "on" | "off") { settings.coverflow_lyrics = "auto".into(); }
-    if !matches!(settings.lyrics_translation.as_str(), "keep" | "none") { settings.lyrics_translation = "keep".into(); }
+    validate_settings(&mut settings);
     // The UI does not edit last-valid paths; preserve them across saves.
     if settings.netease_last_valid_dir.trim().is_empty() { settings.netease_last_valid_dir = existing.netease_last_valid_dir; }
     if settings.qq_last_valid_dir.trim().is_empty() { settings.qq_last_valid_dir = existing.qq_last_valid_dir; }
@@ -2138,6 +2211,142 @@ async fn resolve_song(state: State<'_, AppState>, input: String) -> Result<Value
     Ok(netease::normalize_song(&raw))
 }
 
+fn first_capture(text: &str, patterns: &[&str]) -> Option<String> {
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(c) = re.captures(text) {
+                if let Some(m) = c.get(1) {
+                    return Some(m.as_str().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve any supported NetEase link / ID without being limited to the
+/// "单曲 / 专辑 / 艺术家" search category: song, playlist (歌单), album, artist.
+async fn resolve_ne_link(client: &reqwest::Client, cookie: &str, input: &str) -> Result<Value, String> {
+    let mut t = input.trim().to_string();
+    if t.contains("163cn.tv") || t.contains("url.cn") {
+        if let Ok(resp) = client.get(&t).send().await {
+            let u = resp.url().to_string();
+            if !u.is_empty() { t = u; }
+        }
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("playlist") {
+        let id_s = first_capture(&t, &[r"(?i)playlist/(\d+)", r"(?i)[?&#]id=(\d+)"])
+            .or_else(|| if t.chars().all(|c| c.is_ascii_digit()) { Some(t.clone()) } else { None })
+            .ok_or_else(|| "无法识别歌单链接或 ID".to_string())?;
+        let id: i64 = id_s.parse().map_err(|_| "无效的歌单 ID".to_string())?;
+        return netease::playlist_detail(client, id, cookie).await;
+    }
+    if lower.contains("album") {
+        let id_s = first_capture(&t, &[r"(?i)album/(\d+)", r"(?i)[?&#]id=(\d+)"])
+            .ok_or_else(|| "无法识别专辑链接".to_string())?;
+        let id: i64 = id_s.parse().map_err(|_| "无效的专辑 ID".to_string())?;
+        let mut v = netease::album_detail(client, id, cookie).await?;
+        v["kind"] = json!("album");
+        return Ok(v);
+    }
+    if lower.contains("artist") {
+        let id_s = first_capture(&t, &[r"(?i)artist/(\d+)", r"(?i)[?&#]id=(\d+)"])
+            .ok_or_else(|| "无法识别艺术家链接".to_string())?;
+        let id: i64 = id_s.parse().map_err(|_| "无效的艺术家 ID".to_string())?;
+        let mut v = netease::artist_detail(client, id, cookie).await?;
+        v["kind"] = json!("artist");
+        if v["name"].as_str().unwrap_or("").is_empty() { v["name"] = json!("艺术家"); }
+        return Ok(v);
+    }
+    // Song link / ID (including share text with id=, /song/, codekey=).
+    let id = resolve_song_id(client, &t).await?;
+    let raw = netease::raw_song_detail(client, id, cookie).await?;
+    let mut v = netease::normalize_song(&raw);
+    v["kind"] = json!("song");
+    Ok(v)
+}
+
+async fn resolve_qq_link(client: &reqwest::Client, cred: &qqmusic::QqCred, input: &str) -> Result<Value, String> {
+    let mut t = input.trim().to_string();
+    if Regex::new(r"(?i)c\.y\.qq\.com/base/fcgi-bin/u").map(|re| re.is_match(&t)).unwrap_or(false) {
+        if let Ok(resp) = client.get(&t).send().await {
+            let u = resp.url().to_string();
+            if !u.is_empty() && u != t { t = u; }
+        }
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("playlist") || lower.contains("taoge") || lower.contains("dissid=") || lower.contains("disstid=") {
+        let id_s = first_capture(&t, &[
+            r"(?i)playlist/(\d+)",
+            r"(?i)taoge\.html\?id=(\d+)",
+            r"(?i)[?&](?:id|dissid|disstid)=(\d+)",
+        ]).ok_or_else(|| "无法识别歌单链接或 ID".to_string())?;
+        let tid: i64 = id_s.parse().map_err(|_| "无效的歌单 ID".to_string())?;
+        return qqmusic::playlist_detail(client, cred, tid).await;
+    }
+    if lower.contains("albumdetail") || lower.contains("albummid=") || lower.contains("/album/") {
+        let mid = first_capture(&t, &[
+            r"(?i)albumDetail/([A-Za-z0-9]+)",
+            r"(?i)albummid=([A-Za-z0-9]+)",
+            r"(?i)/album/([A-Za-z0-9]+)",
+        ]).ok_or_else(|| "无法识别专辑链接".to_string())?;
+        let mut v = qqmusic::album_detail(client, cred, &mid).await?;
+        v["kind"] = json!("album");
+        return Ok(v);
+    }
+    if lower.contains("/singer/") || lower.contains("/artist/") || lower.contains("singermid=") {
+        let mid = first_capture(&t, &[
+            r"(?i)/singer/([A-Za-z0-9]+)",
+            r"(?i)/artist/([A-Za-z0-9]+)",
+            r"(?i)singermid=([A-Za-z0-9]+)",
+        ]).ok_or_else(|| "无法识别艺术家链接".to_string())?;
+        let mut v = qqmusic::artist_detail(client, cred, &mid).await?;
+        v["kind"] = json!("artist");
+        if v["name"].as_str().unwrap_or("").is_empty() { v["name"] = json!("艺术家"); }
+        return Ok(v);
+    }
+    // Song link / ID.
+    let re_mid = Regex::new(r"(?:songmid=|/songDetail/)([A-Za-z0-9]+)").unwrap();
+    let re_id = Regex::new(r"songid=(\d+)").unwrap();
+    let detail = if let Some(c) = re_mid.captures(&t) {
+        qqmusic::detail(client, cred, &c[1]).await?
+    } else if let Some(c) = re_id.captures(&t) {
+        let sid: i64 = c[1].parse().unwrap_or(0);
+        let d = qqmusic::call(client, cred, "music.pf_song_detail_svr", "get_song_detail_yqq", json!({"song_id": sid})).await?;
+        d["track_info"].clone()
+    } else if t.chars().all(|c| c.is_ascii_digit()) {
+        let sid: i64 = t.parse().unwrap_or(0);
+        let d = qqmusic::call(client, cred, "music.pf_song_detail_svr", "get_song_detail_yqq", json!({"song_id": sid})).await?;
+        d["track_info"].clone()
+    } else {
+        qqmusic::detail(client, cred, &t).await?
+    };
+    if detail.is_null() { return Err("QQ 歌曲不存在".into()); }
+    let mut v = qqmusic::normalize(&detail);
+    v["kind"] = json!("song");
+    Ok(v)
+}
+
+/// Unified link parser (song / playlist / album / artist) for both platforms.
+/// Not restricted by the search page's platform or category tabs.
+#[tauri::command]
+async fn resolve_link(state: State<'_, AppState>, platform: String, input: String) -> Result<Value, String> {
+    let t = input.trim().to_string();
+    if t.is_empty() { return Err("请粘贴链接或 ID".into()); }
+    let plat = if platform == "qq" { "qq" }
+        else if platform == "ne" { "ne" }
+        else if Regex::new(r"(?i)qq\.com").map(|re| re.is_match(&t)).unwrap_or(false) { "qq" }
+        else { "ne" };
+    if plat == "qq" {
+        let cred = qq_of(&state)?;
+        resolve_qq_link(&state.client, &cred, &t).await
+    } else {
+        let cookie = cookie_of(&state);
+        resolve_ne_link(&state.client, &cookie, &t).await
+    }
+}
+
 // ==================== Download ====================
 
 /// Fetch and validate a cover image before embedding it into an audio file.
@@ -2162,6 +2371,40 @@ async fn fetch_cover_bytes(client: &reqwest::Client, url: &str, referer: Option<
     );
     if !valid { return Err("封面内容不是有效图片".into()); }
     Ok(bytes.to_vec())
+}
+
+/// NetEase image CDN resize parameter helper (e.g. `...jpg?param=1200y1200`).
+fn ne_cover_with_size(url: &str, size: u32) -> String {
+    let raw = url.trim();
+    if raw.is_empty() { return String::new(); }
+    if let Ok(re) = Regex::new(r"([?&])param=\d+y\d+") {
+        if re.is_match(raw) {
+            return re.replace(raw, format!("${{1}}param={size}y{size}")).to_string();
+        }
+    }
+    if raw.contains('?') { format!("{raw}&param={size}y{size}") } else { format!("{raw}?param={size}y{size}") }
+}
+
+/// Try cover URL candidates in order, normalising the first successfully fetched
+/// image to a square JPEG with side length ≤ `cap` (never upscaled).
+async fn fetch_cover_as_jpeg(
+    client: &reqwest::Client,
+    candidates: &[String],
+    referer: Option<&str>,
+    cap: u32,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = "缺少封面地址".to_string();
+    for u in candidates {
+        if u.trim().is_empty() { continue; }
+        match fetch_cover_bytes(client, u, referer).await {
+            Ok(bytes) => match tagger::ensure_cover_jpeg(&bytes, cap, 88) {
+                Ok(jpeg) => return Ok(jpeg),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 static DOWNLOAD_FINALIZE_LOCK: Mutex<()> = Mutex::new(());
@@ -2890,13 +3133,16 @@ struct FinalizeRequest {
     dir: PathBuf,
     base: String,
     meta: tagger::SongMeta,
-    /// Already converted to a square JPEG ≤ 500×500.
+    /// Already converted to a square JPEG; side length ≤ `cover_max_side`.
     cover: Option<Vec<u8>>,
+    /// 0 = no cover expected; otherwise maximum allowed cover side length.
+    cover_max_side: u32,
     /// Already formatted (translation mode) and sanitised for `.lrc` / embedding.
     lyric_text: String,
     want_sidecar: bool,
     want_embed: bool,
     write_metadata: bool,
+    channel_limit: media::ChannelLimit,
     quality_label: String,
 }
 
@@ -2952,7 +3198,8 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
     }
 
     // MP3 is only kept untouched when its frames really are MPEG-1 Layer III.
-    let compatible_ext = source_info.compatible_ext().filter(|ext| {
+    // A channel limit (stereo / mono) forces a downmix when the source exceeds it.
+    let compatible_ext = source_info.compatible_ext_with(req.channel_limit).filter(|ext| {
         *ext != "mp3" || media::mp3_is_mpeg1_layer3(&req.part)
     });
     let (candidate, final_ext, transcoded): (PathBuf, String, bool) = match compatible_ext {
@@ -2970,9 +3217,9 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
             (tmp, ext.to_string(), false)
         }
         None => {
-            let target = source_info.target_format();
+            let target = source_info.target_format_with(req.channel_limit);
             let dst = temp_output_path(&req.dir, target.ext());
-            if let Err(e) = media::transcode_standard(&ffmpeg, &req.part, &dst, &source_info) {
+            if let Err(e) = media::transcode_standard(&ffmpeg, &req.part, &dst, &source_info, req.channel_limit) {
                 let _ = std::fs::remove_file(&dst);
                 let _ = std::fs::remove_file(&req.part);
                 return Err(e);
@@ -2999,8 +3246,17 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
             return Err(format!("输出校验未通过，未生成文件: {e}"));
         }
     };
+    let want_channels = source_info.effective_channels(req.channel_limit);
+    if want_channels > 0 && info.channels != want_channels {
+        let _ = std::fs::remove_file(&candidate);
+        return Err(format!(
+            "输出校验未通过：声道数不符合要求（期望 {} 声道，实际 {} 声道）",
+            want_channels, info.channels
+        ));
+    }
     let expected_title = if req.write_metadata { req.meta.title.as_str() } else { "" };
-    if let Err(e) = tagger::verify_tags(&candidate, expected_title, expect_cover, embed.is_some()) {
+    let cover_max = req.cover_max_side.max(1);
+    if let Err(e) = tagger::verify_tags(&candidate, expected_title, expect_cover, embed.is_some(), cover_max) {
         let _ = std::fs::remove_file(&candidate);
         return Err(format!("输出标签校验未通过，未生成文件: {e}"));
     }
@@ -3047,10 +3303,13 @@ async fn download_song(
     let _guard = DownloadGuard::acquire(&app);
     let mut settings = load_settings();
     let requested_quality = settings.netease_quality.clone();
-    let write_metadata = settings.netease_metadata;
+    let write_metadata = settings.metadata_write;
+    let hq_cover = settings.hq_cover;
+    let cover_limit = settings.cover_limit;
+    let channel_limit = media::ChannelLimit::from_setting(&settings.channels);
     let want_sidecar = settings.lyrics_sidecar;
     let want_embed = settings.lyrics_embed;
-    let keep_translation = settings.lyrics_translation != "none";
+    let translation_mode = lyrics::TranslationMode::from_setting(&settings.lyrics_translation);
     let auto_number = settings.auto_number;
     // Register the cancel/pause control before any network work so a task can be
     // cancelled or paused even while its metadata and download link are resolving.
@@ -3144,7 +3403,7 @@ async fn download_song(
     if want_lyrics {
         match netease::lyric(&state.client, song_id, &cookie).await {
             Ok((orig, trans)) => {
-                lyric_text = lyrics::format_download_lyrics(&orig, &trans, keep_translation);
+                lyric_text = lyrics::format_download_lyrics_mode(&orig, &trans, translation_mode);
                 if lyric_text.trim().is_empty() {
                     notes.push("未找到歌词".into());
                 }
@@ -3152,16 +3411,23 @@ async fn download_song(
             Err(e) => notes.push(format!("歌词获取失败: {e}")),
         }
     }
-    let cover: Option<Vec<u8>> = if write_metadata {
+    let cover_cap: u32 = if hq_cover { tagger::HQ_COVER_MAX_SIDE } else { cover_limit };
+    let want_cover = write_metadata && cover_cap > 0;
+    let cover: Option<Vec<u8>> = if want_cover {
         if pic_url.trim().is_empty() {
             notes.push("缺少封面地址".into());
             None
         } else {
-            match fetch_cover_bytes(&state.client, &pic_url, Some("https://music.163.com/")).await {
-                Ok(bytes) => match tagger::ensure_cover_jpeg(&bytes, tagger::COVER_MAX_SIDE, 88) {
-                    Ok(jpeg) => Some(jpeg),
-                    Err(e) => { notes.push(e); None }
-                },
+            let mut candidates: Vec<String> = Vec::new();
+            if hq_cover {
+                for size in [1200u32, 800] {
+                    let u = ne_cover_with_size(&pic_url, size);
+                    if !u.is_empty() && !candidates.contains(&u) { candidates.push(u); }
+                }
+            }
+            if !candidates.contains(&pic_url) { candidates.push(pic_url.clone()); }
+            match fetch_cover_as_jpeg(&state.client, &candidates, Some("https://music.163.com/"), cover_cap).await {
+                Ok(jpeg) => Some(jpeg),
                 Err(e) => { notes.push(e); None }
             }
         }
@@ -3173,8 +3439,9 @@ async fn download_song(
     };
     let original_label = netease_quality_display(&actual_quality, url_info["sr"].as_u64().unwrap_or(0) as u32, &typ);
     let req = FinalizeRequest {
-        part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover, lyric_text,
-        want_sidecar, want_embed, write_metadata, quality_label: original_label,
+        part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover,
+        cover_max_side: if want_cover { cover_cap } else { 0 },
+        lyric_text, want_sidecar, want_embed, write_metadata, channel_limit, quality_label: original_label,
     };
     let fin = tauri::async_runtime::spawn_blocking(move || finalize_and_standardize(req))
         .await.map_err(|e| format!("音频处理线程异常: {e}"))??;
@@ -3184,6 +3451,7 @@ async fn download_song(
     warnings.extend(notes);
     warnings.extend(fin.notes);
     let warning = warnings.join("；");
+    let degraded = requested_quality != "default" && actual_quality != requested_quality;
     Ok(json!({
         "path": fin.path.to_string_lossy(),
         "lrc": fin.lrc_path.map(|p| p.to_string_lossy().to_string()),
@@ -3192,7 +3460,7 @@ async fn download_song(
         "requested_quality": requested_quality,
         "level": actual_quality,
         "label": fin.label,
-        "degraded": actual_quality != requested_quality,
+        "degraded": degraded,
         "transcoded": fin.transcoded,
         "format": fin.final_ext,
         "source_codec": fin.source_codec,
@@ -3223,11 +3491,12 @@ async fn play_url(
             qqmusic::song_url_info(&state.client, &cred, &key, &mm, &requested, true),
         ).await.map_err(|_| "获取音质超时，请稍后重试".to_string())??;
         let actual = info["quality"].as_str().unwrap_or("").to_string();
+        let degraded = requested != "default" && actual != requested;
         Ok(json!({
             "url": info["url"],
             "quality": actual,
             "requested": requested,
-            "degraded": actual != requested,
+            "degraded": degraded,
             "label": qq_quality_display(&actual),
         }))
     } else {
@@ -3241,13 +3510,14 @@ async fn play_url(
         let actual = info["level"].as_str().filter(|s| !s.is_empty()).unwrap_or(&requested).to_string();
         let sr = info["sr"].as_u64().unwrap_or(0) as u32;
         let typ = info["type"].as_str().unwrap_or("");
+        let degraded = requested != "default" && actual != requested;
         Ok(json!({
             "url": url,
             "quality": actual,
             "sr": sr,
             "type": typ,
             "requested": requested,
-            "degraded": actual != requested,
+            "degraded": degraded,
             "label": netease_quality_display(&actual, sr, typ),
         }))
     }
@@ -3478,10 +3748,13 @@ async fn qq_download(
     let _guard = DownloadGuard::acquire(&app);
     let mut settings = load_settings();
     let requested_quality = settings.qq_quality.clone();
-    let write_metadata = settings.qq_metadata;
+    let write_metadata = settings.metadata_write;
+    let hq_cover = settings.hq_cover;
+    let cover_limit = settings.cover_limit;
+    let channel_limit = media::ChannelLimit::from_setting(&settings.channels);
     let want_sidecar = settings.lyrics_sidecar;
     let want_embed = settings.lyrics_embed;
-    let keep_translation = settings.lyrics_translation != "none";
+    let translation_mode = lyrics::TranslationMode::from_setting(&settings.lyrics_translation);
     let auto_number = settings.auto_number;
     // Register the cancel/pause control before any network work so a task can be
     // cancelled or paused even while its metadata and download link are resolving.
@@ -3570,15 +3843,17 @@ async fn qq_download(
     if want_lyrics {
         match qqmusic::lyric(&state.client, &cred, &mid).await {
             Ok((orig, trans)) => {
-                lyric_text = lyrics::format_download_lyrics(&orig, &trans, keep_translation);
+                lyric_text = lyrics::format_download_lyrics_mode(&orig, &trans, translation_mode);
                 if lyric_text.trim().is_empty() { notes.push("未找到歌词".into()); }
             }
             Err(e) => notes.push(format!("歌词获取失败: {e}")),
         }
     }
-    let cover: Option<Vec<u8>> = if write_metadata {
-        // Fetch the highest-quality QQ cover available (R1200/R800 fallback to
-        // R500), then normalise it to a square JPEG of 500×500 or smaller.
+    let cover_cap: u32 = if hq_cover { tagger::HQ_COVER_MAX_SIDE } else { cover_limit };
+    let want_cover = write_metadata && cover_cap > 0;
+    let cover: Option<Vec<u8>> = if want_cover {
+        // Try the largest QQ cover first (R1200 → R800 → R500); normalise to a
+        // square JPEG with side ≤ cover_cap (HQ cover lifts the 500 px cap).
         let mut candidates: Vec<String> = Vec::new();
         for size in [1200u32, 800, 500] {
             let u = qqmusic::cover_url(&raw, size);
@@ -3588,21 +3863,10 @@ async fn qq_download(
             notes.push("缺少封面地址".into());
             None
         } else {
-            let mut last_err = String::new();
-            let mut picked: Option<Vec<u8>> = None;
-            for u in candidates {
-                match fetch_cover_bytes(&state.client, &u, Some("https://y.qq.com/")).await {
-                    Ok(bytes) => match tagger::ensure_cover_jpeg(&bytes, tagger::COVER_MAX_SIDE, 88) {
-                        Ok(jpeg) => { picked = Some(jpeg); break; }
-                        Err(e) => last_err = e,
-                    },
-                    Err(e) => last_err = e,
-                }
+            match fetch_cover_as_jpeg(&state.client, &candidates, Some("https://y.qq.com/"), cover_cap).await {
+                Ok(jpeg) => Some(jpeg),
+                Err(e) => { notes.push(e); None }
             }
-            if picked.is_none() {
-                notes.push(if last_err.is_empty() { "封面获取失败".into() } else { last_err });
-            }
-            picked
         }
     } else { None };
     let year = raw["time_public"].as_str().filter(|s| !s.is_empty())
@@ -3612,8 +3876,10 @@ async fn qq_download(
     let disc = raw["index_cd"].as_u64().filter(|v| *v > 0).map(|v| v as u32);
     let meta = tagger::SongMeta { title: title.into(), artist: artist.clone(), album: album.into(), year, track, disc };
     let req = FinalizeRequest {
-        part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover, lyric_text,
-        want_sidecar, want_embed, write_metadata, quality_label: qq_quality_display(&actual_quality),
+        part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover,
+        cover_max_side: if want_cover { cover_cap } else { 0 },
+        lyric_text, want_sidecar, want_embed, write_metadata, channel_limit,
+        quality_label: qq_quality_display(&actual_quality),
     };
     let fin = tauri::async_runtime::spawn_blocking(move || finalize_and_standardize(req))
         .await.map_err(|e| format!("音频处理线程异常: {e}"))??;
@@ -3622,6 +3888,7 @@ async fn qq_download(
     warnings.extend(notes);
     warnings.extend(fin.notes);
     let warning = warnings.join("；");
+    let degraded = requested_quality != "default" && actual_quality != requested_quality;
     Ok(json!({
         "path": fin.path.to_string_lossy(),
         "lrc": fin.lrc_path.map(|p| p.to_string_lossy().to_string()),
@@ -3629,7 +3896,7 @@ async fn qq_download(
         "quality": actual_quality,
         "requested_quality": requested_quality,
         "label": fin.label,
-        "degraded": actual_quality != requested_quality,
+        "degraded": degraded,
         "transcoded": fin.transcoded,
         "format": fin.final_ext,
         "source_codec": fin.source_codec,
@@ -4118,7 +4385,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             session_status, start_login, poll_login, logout,
-            get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song,
+            get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song, resolve_link,
             search_albums, search_artists, album_detail, artist_detail,
             download_song, cancel_download, pause_download, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
             begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version, pick_folder,

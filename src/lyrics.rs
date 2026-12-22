@@ -316,23 +316,83 @@ pub fn sanitize_lrc_text(text: &str) -> String {
     s.trim_start_matches('\n').to_string()
 }
 
-/// Format downloaded lyrics for `.lrc` files and embedded lyric tags.
-/// `keep_translation == false` ("不保存翻译") outputs original text only and
-/// strips inline translations; `true` ("保留经典翻译") keeps the server's
-/// original + translation as bilingual lines.  Illegal characters are always
-/// removed in both modes.
-pub fn format_download_lyrics(orig: &str, trans: &str, keep_translation: bool) -> String {
-    let merged = if keep_translation {
-        format_bilingual_lrc(orig, trans)
-    } else {
-        format_original_only_lrc(orig)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationMode {
+    /// 经典：以服务器格式为准（保留内联翻译写法；独立翻译沿用服务器原始时间戳格式）。
+    Classic,
+    /// 标准：统一整理为“原文行 + 同时间戳译文行”的通用双语格式。
+    Standard,
+    /// 无：仅保留原文，剥离内联与独立翻译。
+    None,
+}
+
+impl TranslationMode {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "classic" => TranslationMode::Classic,
+            "standard" | "keep" => TranslationMode::Standard,
+            _ => TranslationMode::None,
+        }
+    }
+}
+
+fn has_inline_translation(text: &str) -> bool {
+    Regex::new(r"(?s)[\(（\[【]\s*(?:翻译|翻譯|译文|譯文|translation)\s*[：:]")
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+}
+
+/// 经典翻译：保留服务器原始格式。内联 `(翻译：…)` 原样保留；独立的服务器
+/// 翻译轨在匹配到原文时间戳时，以服务器原始行（含其原始时间戳写法）附在
+/// 原文行之后，不重排为统一标准格式。
+pub fn format_classic_lrc(orig: &str, trans: &str) -> String {
+    let tag_re = Regex::new(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]").unwrap();
+    // timestamp ms -> raw server translation line (preserving its own timestamp format)
+    let mut trans_map: HashMap<i64, String> = HashMap::new();
+    for line in trans.lines() {
+        let raw = line.trim_end_matches('\r');
+        let (_prefix, rest, times) = strip_leading_times(raw, &tag_re);
+        if times.is_empty() || rest.trim().is_empty() { continue; }
+        for ms in times {
+            trans_map.entry(ms).or_insert_with(|| raw.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in orig.lines() {
+        let raw = line.trim_end_matches('\r');
+        out.push(raw.to_string());
+        let (_prefix, rest, times) = strip_leading_times(raw, &tag_re);
+        if times.is_empty() || has_inline_translation(rest) { continue; }
+        let ext = times.iter().find_map(|ms| trans_map.get(ms)).cloned();
+        if let Some(tline) = ext {
+            let (_tp, trest, _tt) = strip_leading_times(tline.trim_end_matches('\r'), &tag_re);
+            if !trest.trim().is_empty() && trest.trim() != rest.trim() && !out.last().map(|l| l == &tline).unwrap_or(false) {
+                out.push(tline);
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Format downloaded lyrics for `.lrc` files and embedded lyric tags according
+/// to the selected translation mode.  Illegal characters are always removed.
+pub fn format_download_lyrics_mode(orig: &str, trans: &str, mode: TranslationMode) -> String {
+    let merged = match mode {
+        TranslationMode::Classic => format_classic_lrc(orig, trans),
+        TranslationMode::Standard => format_bilingual_lrc(orig, trans),
+        TranslationMode::None => format_original_only_lrc(orig),
     };
     sanitize_lrc_text(&merged)
 }
 
+/// Backwards-compatible helper used by existing unit tests.
+pub fn format_download_lyrics(orig: &str, trans: &str, keep_translation: bool) -> String {
+    format_download_lyrics_mode(orig, trans, if keep_translation { TranslationMode::Standard } else { TranslationMode::None })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_bilingual_lrc, format_download_lyrics, format_original_only_lrc, sanitize_lrc_text};
+    use super::{format_bilingual_lrc, format_classic_lrc, format_download_lyrics, format_download_lyrics_mode, format_original_only_lrc, sanitize_lrc_text, TranslationMode};
 
     #[test]
     fn original_only_strips_inline_and_external_translations() {
@@ -386,6 +446,31 @@ mod tests {
             format_bilingual_lrc(orig, trans),
             "[00:01.91]Hello\n[00:01.91]你好\n[00:03.00]Music"
         );
+    }
+
+    #[test]
+    fn classic_keeps_server_format_and_standard_normalises() {
+        // Classic keeps inline translation syntax as supplied by the server and
+        // leaves separate translation timestamps in their original form.
+        let orig = "[ti:Song]\n[00:01.91]Hello (翻译：你好)\n[00:04.2]World";
+        let trans = "[00:04.20]世界";
+        assert_eq!(
+            format_classic_lrc(orig, trans),
+            "[ti:Song]\n[00:01.91]Hello (翻译：你好)\n[00:04.2]World\n[00:04.20]世界"
+        );
+        // Standard splits inline translations and reuses the original timestamp.
+        assert_eq!(
+            format_download_lyrics_mode(orig, trans, TranslationMode::Standard),
+            "[ti:Song]\n[00:01.91]Hello\n[00:01.91]你好\n[00:04.2]World\n[00:04.2]世界"
+        );
+        // None strips both inline and external translations.
+        assert_eq!(
+            format_download_lyrics_mode(orig, trans, TranslationMode::None),
+            "[ti:Song]\n[00:01.91]Hello\n[00:04.2]World"
+        );
+        // Classic still sanitises illegal characters.
+        let dirty = format_download_lyrics_mode("[00:01.00]A\u{200B} (翻译：甲\u{0001}乙)", "", TranslationMode::Classic);
+        assert_eq!(dirty, "[00:01.00]A (翻译：甲乙)");
     }
 
     #[test]

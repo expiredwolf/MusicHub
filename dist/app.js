@@ -195,12 +195,29 @@ function formatAppVersion(v) {
   if (!m) return raw ? `v${raw}` : '';
   return `v${m[1]}.${m[2]}.${m[3].padStart(2, '0')}`;
 }
+async function tauriCurrentWindow() {
+  try { return (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow) ? window.__TAURI__.window.getCurrentWindow() : null; }
+  catch (_) { return null; }
+}
+async function windowMinimize() { const w = await tauriCurrentWindow(); if (w) { try { await w.minimize(); } catch (_) {} } }
+async function windowToggleMaximize() { const w = await tauriCurrentWindow(); if (w) { try { await w.toggleMaximize(); } catch (_) {} } }
+async function windowClose() { const w = await tauriCurrentWindow(); if (w) { try { await w.close(); } catch (_) {} } }
+async function syncMaximizeButton() {
+  const w = await tauriCurrentWindow();
+  if (!w) return;
+  try {
+    const max = await w.isMaximized();
+    setMorphIcon($('tbMaxIcon'), max ? 'copy' : 'square', true);
+    const btn = $('tbMax');
+    if (btn) { const label = tr(max ? '还原' : '最大化'); btn.title = label; btn.setAttribute('aria-label', label); }
+  } catch (_) {}
+}
 async function loadAppVersion() {
   let v = '';
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.43');
+  const display = formatAppVersion(v || '1.0.44');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -209,7 +226,7 @@ async function loadAppVersion() {
 }
 
 // ==================== Language / localization ====================
-const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载目录文本框可直接选择文件夹，右侧「打开」可查看目录。设置修改后会自动保存。命名模板支持 <code>{title}</code> 与 <code>{artist}</code>，默认 <code>{title} - {artist}</code>；开启「自动编号」后，批量下载会按列表顺序保存为 <code>000 歌曲标题</code>、<code>001 歌曲标题</code>…。歌词设置（.lrc、内嵌歌词、翻译模式）对两个平台统一生效。下载完成后会自动整理为兼容模式输出：标签按标准写入（MP3 使用 ID3v2.3，FLAC 使用 Vorbis Comments，M4A 使用 iTunes ilst），封面统一转为正方形 JPEG 500×500 或以下，文本剔除非法字符；音频数据不会降级，仅在不兼容时通过 FFmpeg 转为同质量的兼容格式（例如 FLAC 保留原始采样率 / 位深 / 声道，MP3 输出为 MPEG-1 Layer III 并保持原比特率 / 采样率），并通过完整解码与标签校验后才会输出文件。';
+const SETTINGS_NOTE_KEY = '两个平台默认分别保存到系统「音乐」文件夹下的「Music_Hub/Netease_Download」和「Music_Hub/QQ_Music_Download」，安装程序与应用启动时会自动创建；点击下载位置文本框可直接选择文件夹，右侧「打开」可查看目录。所有设置修改后会自动保存。下载整理采用兼容模式：标签按标准写入（MP3 使用 ID3v2.3，FLAC / Ogg Vorbis 使用 Vorbis Comments，M4A 使用 iTunes ilst），封面默认为正方形 JPEG 500×500 或以下（高质量专辑封面开启时以最高像素写入，仍为标准 JPEG），文本剔除非法字符；音频数据不会降级，仅在不兼容时通过 FFmpeg 转为同质量的兼容格式，并通过完整解码与标签校验后才会输出文件。';
 function applyStaticI18n(root = document) {
   root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
   root.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
@@ -1372,6 +1389,9 @@ async function doSearch() {
   const kw = $('searchInput').value.trim();
   if (!kw) { toast(tr('请输入搜索关键词'), 'err'); return; }
   if (looksLikeLink(kw)) return parseLink();
+  const pTabs = $('searchPlatformTabs'), tTabs = $('searchTypeTabs');
+  if (pTabs) pTabs.classList.remove('hidden');
+  if (tTabs) tTabs.classList.remove('hidden');
   closeSearchDetail();
   const status = $('searchStatus');
   const out = $('searchResults');
@@ -1411,13 +1431,8 @@ async function doSearch() {
 async function parseLink() {
   const raw = $('searchInput').value.trim();
   if (!raw) { toast(tr('请粘贴歌曲链接或 ID'), 'err'); return; }
-  const input = extractLinkInput(raw);
   const detected = detectLinkPlatform(raw);
-  if (detected && detected !== state.searchPlatform) {
-    state.searchPlatform = detected;
-    document.querySelectorAll('#searchPlatformTabs .tab').forEach(x => x.classList.toggle('active', x.dataset.platform === detected));
-  }
-  setSearchTypeUi('song');
+  const platform = detected || state.searchPlatform || 'ne';
   closeSearchDetail();
   const out = $('searchResults');
   out.classList.remove('hidden');
@@ -1427,19 +1442,36 @@ async function parseLink() {
   state.searchResultsData = null;
   renderSkeleton(out, 'song', 1);
   try {
-    const song = state.searchPlatform === 'qq'
-      ? await invoke('qq_resolve', { input })
-      : await invoke('resolve_song', { input });
+    const res = await invoke('resolve_link', { platform, input: raw });
     if (seq !== parseLink._seq) return;
-    if (song.source === 'qq') state.qqSongs.set(song.mid, song); else cacheSong(song);
-    state.searchResultsData = { kind: 'song', platform: state.searchPlatform, items: [song], keyword: input, link: true };
-    renderSongs(out, [song], '');
-    status.textContent = tr('解析成功');
+    const kind = (res && res.kind) || 'song';
+    if (kind === 'song') {
+      const song = res;
+      if (song.source === 'qq') state.qqSongs.set(song.mid, song); else cacheSong(song);
+      state.searchResultsData = { kind: 'song', platform: song.source || platform, items: [song], keyword: raw, link: true };
+      $('searchDetail').classList.add('hidden');
+      renderSongs(out, [song], '');
+      status.textContent = tr('解析成功');
+    } else {
+      const songs = (res && res.songs) || [];
+      for (const s of songs) { if (s.source === 'qq') state.qqSongs.set(s.mid, s); else cacheSong(s); }
+      state.searchDetail = { kind, platform: res.source || platform, info: res, songs, loading: false };
+      out.classList.add('hidden');
+      renderSearchDetail();
+      status.textContent = kind === 'playlist'
+        ? tr('已解析歌单：{name}', { name: res.name || tr('歌单') })
+        : kind === 'album'
+          ? tr('已解析专辑：{name}', { name: res.name || tr('专辑') })
+          : tr('已解析艺术家：{name}', { name: res.name || tr('艺术家') });
+    }
     switchView('search');
-    $('searchResults').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const target = kind === 'song' ? $('searchResults') : $('searchDetail');
+    if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
   } catch (e) {
     if (seq !== parseLink._seq) return;
     status.textContent = '';
+    $('searchDetail').classList.add('hidden');
+    out.classList.remove('hidden');
     renderSongs(out, [], String(e));
     toast(String(e), 'err');
   }
@@ -1501,14 +1533,18 @@ function renderSearchDetail() {
   panel.classList.remove('hidden');
   const it = d.info || {};
   const isAlbum = d.kind === 'album';
-  $('searchDetailTitle').textContent = it.name || (isAlbum ? tr('专辑') : tr('艺术家'));
+  const isPlaylist = d.kind === 'playlist';
+  $('searchDetailTitle').textContent = it.name || (isAlbum ? tr('专辑') : isPlaylist ? tr('歌单') : tr('艺术家'));
   const cover = $('searchDetailCover');
   if (cover) {
     if (it.pic) { cover.src = it.pic; cover.style.display = ''; }
     else { cover.removeAttribute('src'); cover.style.display = 'none'; }
   }
   const metaBits = [];
-  if (isAlbum) {
+  if (isPlaylist) {
+    if (it.creator || it.artist) metaBits.push(tr('创建者：{name}', { name: it.creator || it.artist }));
+    if (it.song_count) metaBits.push(tr('共 {n} 首', { n: it.song_count }));
+  } else if (isAlbum) {
     if (it.artist) metaBits.push(tr('艺术家：{name}', { name: it.artist }));
     if (it.year) metaBits.push(tr('发行年份：{year}', { year: it.year }));
     if (it.song_count) metaBits.push(tr('共 {n} 首', { n: it.song_count }));
@@ -1540,7 +1576,7 @@ function closeSearchDetail() {
 function batchDownloadSearchDetail() {
   const d = state.searchDetail;
   if (!d || !d.songs || !d.songs.length) { toast(tr('没有可下载的歌曲'), 'err'); return; }
-  const label = (d.info && d.info.name) || (d.kind === 'album' ? tr('专辑') : tr('艺术家'));
+  const label = (d.info && d.info.name) || (d.kind === 'album' ? tr('专辑') : d.kind === 'playlist' ? tr('歌单') : tr('艺术家'));
   batchDownloadSongs(d.songs, label);
 }
 
@@ -1548,13 +1584,13 @@ function batchDownloadSearchDetail() {
 const DOWNLOAD_CONCURRENCY = 3;
 const DOWNLOAD_HISTORY_KEY = 'musichub.downloadHistory.v1';
 const TASK_ICONS = {
-  pause: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>',
-  play: '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15l12-7.5z"/></svg>',
-  x: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
-  trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>',
-  alert: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
-  check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
-  retry: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
+  pause: '<morph-icon data-icon="pause" data-size="15" data-stroke="2"></morph-icon>',
+  play: '<morph-icon data-icon="play" data-size="15" data-stroke="2"></morph-icon>',
+  x: '<morph-icon data-icon="x" data-size="16" data-stroke="2"></morph-icon>',
+  trash: '<morph-icon data-icon="trash-2" data-size="16" data-stroke="2"></morph-icon>',
+  alert: '<morph-icon data-icon="circle-alert" data-size="15" data-stroke="2"></morph-icon>',
+  check: '<morph-icon data-icon="circle-check" data-size="14" data-stroke="2"></morph-icon>',
+  retry: '<morph-icon data-icon="rotate-cw" data-size="14" data-stroke="2"></morph-icon>',
 };
 
 function showDownloadDoneToast(song, res, batch) {
@@ -1959,6 +1995,7 @@ function renderTasks() {
   else { activeEl.className = 'task-list empty-state'; activeEl.textContent = tr('暂无下载任务'); }
   if (done.length) { doneEl.className = 'task-list'; doneEl.innerHTML = done.map(renderDoneTaskCard).join(''); }
   else { doneEl.className = 'task-list empty-state'; doneEl.textContent = tr('暂无已下载歌曲'); }
+  initMorphIcons(activeEl); initMorphIcons(doneEl);
   const clearBtn = $('clearAllTasksBtn'); if (clearBtn) clearBtn.disabled = !state.tasks.length;
   renderDownloadNav();
 }
@@ -2223,31 +2260,106 @@ function openDownloadDir(platform) {
   return openFolderPath(path);
 }
 
+function effectiveTheme() {
+  const pref = (state.settings && state.settings.theme) || 'system';
+  if (pref === 'light' || pref === 'dark') return pref;
+  try { return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; } catch (_) { return 'dark'; }
+}
+function applyThemeSetting() {
+  const theme = effectiveTheme();
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.themePref = (state.settings && state.settings.theme) || 'system';
+  document.documentElement.style.colorScheme = theme;
+}
+function syncSettingsDependencies() {
+  const metaEl = $('setMetadataWrite');
+  const hqEl = $('setHqCover');
+  const row = $('rowHqCover');
+  if (!metaEl || !hqEl) return;
+  const on = !!metaEl.checked;
+  hqEl.disabled = !on;
+  if (row) row.classList.toggle('is-disabled', !on);
+  const sw = hqEl.closest && hqEl.closest('label.switch');
+  if (sw) {
+    sw.classList.toggle('is-disabled', !on);
+    sw.title = on ? '' : tr('元数据写入未开启');
+  }
+}
 function renderSettings() {
-  const s = state.settings || {};
-  const dirs = state.defaultDirs || {};
+  const raw = state.settings || {};
+  const s = Object.assign({}, raw);
   const set = (id, v) => { const el = $(id); if (!el) return; if (el.type === 'checkbox') el.checked = !!v; else el.value = v || ''; };
-  set('setNeQuality', s.netease_quality || 'lossless');
-  set('setNeMeta', s.netease_metadata ?? true);
-  set('setNeDir', s.netease_dir || dirs.ne || '');
-  set('setNeNaming', s.netease_naming || NAMING_DEFAULT);
-  set('setQqQuality', s.qq_quality || 'AI00');
-  set('setQqMeta', s.qq_metadata ?? true);
+  const hasOpt = (id, v) => { const el = $(id); return el && [...el.options].some(o => o.value === v); };
+  set('setNeQuality', hasOpt('setNeQuality', s.netease_quality) ? s.netease_quality : 'default');
+  set('setQqQuality', hasOpt('setQqQuality', s.qq_quality) ? s.qq_quality : 'default');
+  set('setChannels', ['original', 'stereo', 'mono'].includes(s.channels) ? s.channels : 'original');
+  set('setMetadataWrite', s.metadata_write !== false);
+  set('setHqCover', s.hq_cover === true);
   set('setLyricsSidecar', s.lyrics_sidecar !== false);
-  set('setLyricsEmbed', s.lyrics_embed !== false);
-  set('setLyricsTranslation', s.lyrics_translation === 'none' ? 'none' : 'keep');
-  set('setQqDir', s.qq_dir || dirs.qq || '');
+  set('setLyricsEmbed', s.lyrics_embed === true);
+  set('setLyricsTranslation', ['classic', 'standard', 'none'].includes(s.lyrics_translation) ? s.lyrics_translation : 'none');
+  set('setTheme', ['system', 'dark', 'light'].includes(s.theme) ? s.theme : 'system');
+  set('setDevicePreset', ['default', 'mp3', 'pen'].includes(s.device_preset) ? s.device_preset : 'default');
+  set('setNeDir', s.netease_dir || (state.defaultDirs && state.defaultDirs.ne) || '');
+  set('setNeNaming', s.netease_naming || NAMING_DEFAULT);
+  set('setQqDir', s.qq_dir || (state.defaultDirs && state.defaultDirs.qq) || '');
   set('setQqNaming', s.qq_naming || NAMING_DEFAULT);
   set('setLanguage', state.language || s.language || 'zh');
   set('setCoverflowLyrics', s.coverflow_lyrics || 'auto');
   set('setSpectrumEnabled', s.spectrum_enabled === false ? 'off' : 'on');
   set('setAutoNumber', s.auto_number ? 'on' : 'off');
+  const dirs = state.defaultDirs || {};
   const neDir = $('setNeDir'), qqDir = $('setQqDir');
   const musicDefault = tr('默认：系统 Music 文件夹');
   if (neDir) neDir.placeholder = dirs.ne ? tr('默认：{dir}', { dir: dirs.ne }) : musicDefault;
   if (qqDir) qqDir.placeholder = dirs.qq ? tr('默认：{dir}', { dir: dirs.qq }) : musicDefault;
+  syncSettingsDependencies();
   updateNamingPreview('ne');
   updateNamingPreview('qq');
+}
+
+// One-click presets: only adjust download-related settings, never lock or touch
+// save locations, theme, language, cover flow lyrics or spectrum settings.
+function applyDevicePreset(preset) {
+  const s = state.settings || (state.settings = {});
+  const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
+  const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+  if (preset === 'mp3') {
+    setVal('setNeQuality', 'exhigh');
+    setVal('setQqQuality', 'M800');
+    setVal('setChannels', 'stereo');
+    setChk('setMetadataWrite', true);
+    setChk('setHqCover', false);
+    s.cover_limit = 300;
+    setChk('setLyricsSidecar', true);
+    setVal('setLyricsTranslation', 'standard');
+    setChk('setLyricsEmbed', false);
+  } else if (preset === 'pen') {
+    setVal('setNeQuality', 'hires');
+    setVal('setQqQuality', 'Q000');
+    setVal('setChannels', 'stereo');
+    setChk('setMetadataWrite', true);
+    setChk('setHqCover', false);
+    s.cover_limit = 0;
+    setChk('setLyricsSidecar', true);
+    setVal('setLyricsTranslation', 'none');
+    setChk('setLyricsEmbed', false);
+  } else {
+    preset = 'default';
+    setVal('setNeQuality', 'default');
+    setVal('setQqQuality', 'default');
+    setVal('setChannels', 'original');
+    setChk('setMetadataWrite', true);
+    setChk('setHqCover', false);
+    s.cover_limit = 500;
+    setChk('setLyricsSidecar', true);
+    setVal('setLyricsTranslation', 'none');
+    setChk('setLyricsEmbed', false);
+  }
+  s.device_preset = preset;
+  setVal('setDevicePreset', preset);
+  syncSettingsDependencies();
+  autoSaveSettings(true);
 }
 
 // ---------- Auto-saving settings (no explicit save button) ----------
@@ -2255,14 +2367,25 @@ let settingsSaveTimer = null;
 let settingsSaveSeq = 0;
 function collectSettingsFromDom() {
   const cur = state.settings || {};
+  const val = (id, fallback) => { const el = $(id); return el ? el.value : fallback; };
+  const chk = (id, fallback) => { const el = $(id); return el ? el.checked : fallback; };
+  const neQ = val('setNeQuality', cur.netease_quality || 'default');
+  const qqQ = val('setQqQuality', cur.qq_quality || 'default');
   return Object.assign({}, cur, {
-    netease_quality: $('setNeQuality').value, qq_quality: $('setQqQuality').value,
-    netease_metadata: $('setNeMeta').checked, qq_metadata: $('setQqMeta').checked,
-    lyrics_sidecar: $('setLyricsSidecar') ? $('setLyricsSidecar').checked : (cur.lyrics_sidecar !== false),
-    lyrics_embed: $('setLyricsEmbed') ? $('setLyricsEmbed').checked : (cur.lyrics_embed !== false),
-    lyrics_translation: $('setLyricsTranslation') ? ($('setLyricsTranslation').value === 'none' ? 'none' : 'keep') : (cur.lyrics_translation === 'none' ? 'none' : 'keep'),
-    netease_dir: $('setNeDir').value.trim(), qq_dir: $('setQqDir').value.trim(),
-    netease_naming: $('setNeNaming').value.trim() || NAMING_DEFAULT, qq_naming: $('setQqNaming').value.trim() || NAMING_DEFAULT,
+    netease_quality: neQ || 'default', qq_quality: qqQ || 'default',
+    metadata_write: chk('setMetadataWrite', cur.metadata_write !== false),
+    hq_cover: chk('setHqCover', !!cur.hq_cover),
+    cover_limit: [0, 300, 500].includes(Number(cur.cover_limit)) ? Number(cur.cover_limit) : 500,
+    channels: val('setChannels', cur.channels || 'original') || 'original',
+    lyrics_sidecar: chk('setLyricsSidecar', cur.lyrics_sidecar !== false),
+    lyrics_embed: chk('setLyricsEmbed', cur.lyrics_embed === true),
+    lyrics_translation: (() => { const v = val('setLyricsTranslation', cur.lyrics_translation || 'none'); return ['classic', 'standard', 'none'].includes(v) ? v : 'none'; })(),
+    theme: (() => { const v = val('setTheme', cur.theme || 'system'); return ['system', 'dark', 'light'].includes(v) ? v : 'system'; })(),
+    device_preset: (() => { const v = val('setDevicePreset', cur.device_preset || 'default'); return ['default', 'mp3', 'pen'].includes(v) ? v : 'default'; })(),
+    netease_dir: ($('setNeDir') ? $('setNeDir').value.trim() : (cur.netease_dir || '')),
+    qq_dir: ($('setQqDir') ? $('setQqDir').value.trim() : (cur.qq_dir || '')),
+    netease_naming: ($('setNeNaming') ? $('setNeNaming').value.trim() : '') || cur.netease_naming || NAMING_DEFAULT,
+    qq_naming: ($('setQqNaming') ? $('setQqNaming').value.trim() : '') || cur.qq_naming || NAMING_DEFAULT,
     language: $('setLanguage') ? $('setLanguage').value : (cur.language || state.language || 'zh'),
     coverflow_lyrics: $('setCoverflowLyrics') ? $('setCoverflowLyrics').value : (cur.coverflow_lyrics || 'auto'),
     spectrum_enabled: $('setSpectrumEnabled') ? $('setSpectrumEnabled').value !== 'off' : (cur.spectrum_enabled !== false),
@@ -2289,6 +2412,8 @@ async function autoSaveSettings(immediate = false) {
     const saved = await invoke('save_settings', { settings: s });
     if (seq !== settingsSaveSeq) return;
     state.settings = saved;
+    applyThemeSetting();
+    syncSettingsDependencies();
     if (state.coverFlow && state.coverFlow.open) syncCoverFlowLyric(true);
     applySpectrumSetting();
     setSettingsStatus(tr('已自动保存'), 'ok');
@@ -2301,6 +2426,7 @@ async function autoSaveSettings(immediate = false) {
 
 // ==================== Player ====================
 const NE_QUALITIES = [
+  ['default', '默认（最高质量）'],
   ['standard', '标准 16bit 44.1kHz Mp3'],
   ['exhigh', '极高 16bit 44.1kHz Mp3'],
   ['lossless', '无损 16bit 44.1kHz Flac'],
@@ -2311,6 +2437,7 @@ const NE_QUALITIES = [
   ['dolby', '杜比全景声 24bit 48kHz Mp4'],
 ];
 const QQ_QUALITIES = [
+  ['default', '默认（最高质量）'],
   ['AI00', '臻品母带 24bit 192kHz Flac'],
   ['Q000', '臻品音质 24bit 48kHz Flac'],
   ['Q001', '臻品全景声 5.1 24bit 48kHz Flac'],
@@ -2757,8 +2884,9 @@ function updateCoverFlowMeta(displayIndex) {
   const playing = idx === state.player.index;
   const badge = $('coverFlowState');
   if (badge) {
-    badge.textContent = playing ? tr('正在播放') : tr('单击封面播放');
+    badge.textContent = playing ? tr('正在播放') : '';
     badge.classList.toggle('is-playing', playing);
+    badge.classList.toggle('hidden', !playing);
   }
 }
 
@@ -3430,6 +3558,7 @@ function openPlayerView() {
     return;
   }
   $('playView').classList.remove('hidden');
+  document.documentElement.classList.add('play-open');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
   warmSpectrumAudio();
@@ -3448,6 +3577,7 @@ function closePlayerView() {
   cancelSpectrumDecay();
   $('playView').classList.remove('controls-idle');
   $('playView').classList.add('hidden');
+  document.documentElement.classList.remove('play-open');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
 }
@@ -4491,7 +4621,18 @@ window.addEventListener('DOMContentLoaded', async () => {
   state.language = (state.settings && state.settings.language === 'en') ? 'en' : 'zh';
   I18N.setLang(state.language);
   document.documentElement.lang = state.language === 'en' ? 'en' : 'zh-CN';
+  applyThemeSetting();
   applyStaticI18n();
+  try {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onSysTheme = () => { if (((state.settings && state.settings.theme) || 'system') === 'system') applyThemeSetting(); };
+    if (mq.addEventListener) mq.addEventListener('change', onSysTheme); else if (mq.addListener) mq.addListener(onSysTheme);
+  } catch (_) {}
+  (async () => {
+    const w = await tauriCurrentWindow();
+    if (w && w.onResized) { try { await w.onResized(() => { syncMaximizeButton(); }); } catch (_) {} }
+    syncMaximizeButton();
+  })();
   {
     const [t0, s0] = viewMetaFor(state.view);
     $('viewTitle').textContent = t0;
@@ -4534,11 +4675,16 @@ window.addEventListener('DOMContentLoaded', async () => {
   // on a touch tap (and keep them hidden until hover with a mouse).
   document.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, { capture: true, passive: true });
   // Settings auto-save (no explicit save button anymore).
-  ['setNeQuality', 'setQqQuality', 'setNeMeta', 'setQqMeta', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
+  ['setNeQuality', 'setQqQuality', 'setChannels', 'setMetadataWrite', 'setHqCover', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setTheme', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
     const el = $(id);
     if (!el) return;
-    el.addEventListener('change', () => autoSaveSettings(true));
+    el.addEventListener('change', () => {
+      if (id === 'setMetadataWrite') syncSettingsDependencies();
+      autoSaveSettings(true);
+    });
   });
+  const presetEl = $('setDevicePreset');
+  if (presetEl) presetEl.addEventListener('change', () => applyDevicePreset(presetEl.value));
   ['setNeNaming', 'setQqNaming'].forEach(id => {
     const el = $(id);
     if (!el) return;

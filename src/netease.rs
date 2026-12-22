@@ -757,7 +757,8 @@ pub async fn playlists(client: &Client, uid: i64, cookie: &str) -> Result<Vec<Va
     })).collect())
 }
 
-pub async fn playlist_tracks(client: &Client, playlist_id: i64, cookie: &str) -> Result<Vec<Value>, String> {
+/// Full playlist detail (name / cover / creator / description + complete song list).
+pub async fn playlist_detail(client: &Client, playlist_id: i64, cookie: &str) -> Result<Value, String> {
     let builder = client
         .get(PLAYLIST_DETAIL_API)
         .headers(base_headers(cookie))
@@ -776,31 +777,49 @@ pub async fn playlist_tracks(client: &Client, playlist_id: i64, cookie: &str) ->
             map.insert(id, normalize_song(s));
         }
     }
-    if ids.is_empty() {
-        return Ok(tracks.iter().map(normalize_song).collect());
-    }
-    let mut slots: Vec<Option<Value>> = ids.iter().map(|id| map.remove(id)).collect();
-    let missing: Vec<i64> = ids.iter().zip(slots.iter()).filter(|(_, s)| s.is_none()).map(|(id, _)| *id).collect();
-    if !missing.is_empty() {
-        match fetch_song_details(client, &missing, cookie).await {
-            Ok(extra) => {
-                let mut extra_map: std::collections::HashMap<i64, Value> = extra.into_iter()
-                    .filter_map(|s| s["id"].as_i64().map(|id| (id, s)))
-                    .collect();
-                for (id, slot) in ids.iter().zip(slots.iter_mut()) {
-                    if slot.is_none() {
-                        *slot = Some(extra_map.remove(id).unwrap_or_else(|| placeholder_song(*id)));
+    let songs: Vec<Value> = if ids.is_empty() {
+        tracks.iter().map(normalize_song).collect()
+    } else {
+        let mut slots: Vec<Option<Value>> = ids.iter().map(|id| map.remove(id)).collect();
+        let missing: Vec<i64> = ids.iter().zip(slots.iter()).filter(|(_, s)| s.is_none()).map(|(id, _)| *id).collect();
+        if !missing.is_empty() {
+            match fetch_song_details(client, &missing, cookie).await {
+                Ok(extra) => {
+                    let mut extra_map: std::collections::HashMap<i64, Value> = extra.into_iter()
+                        .filter_map(|s| s["id"].as_i64().map(|id| (id, s)))
+                        .collect();
+                    for (id, slot) in ids.iter().zip(slots.iter_mut()) {
+                        if slot.is_none() {
+                            *slot = Some(extra_map.remove(id).unwrap_or_else(|| placeholder_song(*id)));
+                        }
+                    }
+                }
+                Err(_) => {
+                    for (id, slot) in ids.iter().zip(slots.iter_mut()) {
+                        if slot.is_none() { *slot = Some(placeholder_song(*id)); }
                     }
                 }
             }
-            Err(_) => {
-                for (id, slot) in ids.iter().zip(slots.iter_mut()) {
-                    if slot.is_none() { *slot = Some(placeholder_song(*id)); }
-                }
-            }
         }
-    }
-    Ok(slots.into_iter().zip(ids.iter()).map(|(s, id)| s.unwrap_or_else(|| placeholder_song(*id))).collect())
+        slots.into_iter().zip(ids.iter()).map(|(s, id)| s.unwrap_or_else(|| placeholder_song(*id))).collect()
+    };
+    Ok(json!({
+        "kind": "playlist",
+        "id": playlist_id,
+        "name": pl["name"].as_str().unwrap_or("歌单"),
+        "creator": pl["creator"]["nickname"].as_str().unwrap_or(""),
+        "artist": pl["creator"]["nickname"].as_str().unwrap_or(""),
+        "pic": pl["coverImgUrl"].as_str().filter(|s| !s.is_empty()).or(pl["coverImgUrl"].as_str()).unwrap_or(""),
+        "description": pl["description"].as_str().unwrap_or(""),
+        "song_count": songs.len(),
+        "songs": songs,
+        "source": "ne",
+    }))
+}
+
+pub async fn playlist_tracks(client: &Client, playlist_id: i64, cookie: &str) -> Result<Vec<Value>, String> {
+    let detail = playlist_detail(client, playlist_id, cookie).await?;
+    Ok(detail["songs"].as_array().cloned().unwrap_or_default())
 }
 
 pub async fn daily_songs(client: &Client, cookie: &str) -> Result<Vec<Value>, String> {
@@ -844,6 +863,9 @@ const NE_QUALITY_LADDER: &[&str] = &["jymaster", "sky", "jyeffect", "hires", "lo
 
 fn ne_quality_chain(requested: &str) -> Vec<&'static str> {
     let mut chain: Vec<&'static str> = Vec::new();
+    // "default" (默认 / 最高质量): start from the highest ladder entry and let
+    // the server's actual delivery + automatic fallback decide.
+    let requested = if requested == "default" || requested.trim().is_empty() { "jymaster" } else { requested };
     if requested == "dolby" {
         chain.push("dolby");
         chain.extend_from_slice(NE_QUALITY_LADDER);

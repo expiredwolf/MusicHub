@@ -7,6 +7,9 @@ use lofty::prelude::*;
 use lofty::tag::{ItemKey, Tag, TagType};
 
 pub const COVER_MAX_SIDE: u32 = 500;
+/// Upper bound used when the high-quality cover option is enabled (the normal
+/// 500×500 limit is lifted; the highest available cover is only cropped square).
+pub const HQ_COVER_MAX_SIDE: u32 = 4096;
 pub const DEFAULT_TITLE: &str = "未知歌曲";
 pub const DEFAULT_ARTIST: &str = "未知艺术家";
 pub const DEFAULT_ALBUM: &str = "未知专辑";
@@ -249,7 +252,9 @@ pub fn write_tags(
         tag.insert_text(ItemKey::Comment, "Downloaded with MusicHub".to_string());
         tag.remove_picture_type(PictureType::CoverFront);
         if let Some(bytes) = cover {
-            if is_valid_cover_jpeg(bytes, COVER_MAX_SIDE) {
+            // Callers normalise covers to the effective limit; allow up to the
+            // high-quality cap here (verify_tags checks the exact current cap).
+            if is_valid_cover_jpeg(bytes, HQ_COVER_MAX_SIDE) {
                 let pic = Picture::unchecked(bytes.to_vec())
                     .pic_type(PictureType::CoverFront)
                     .mime_type(MimeType::Jpeg)
@@ -277,6 +282,7 @@ pub fn verify_tags(
     expected_title: &str,
     expect_cover: bool,
     expect_lyrics: bool,
+    cover_max_side: u32,
 ) -> Result<(), String> {
     let ext = path
         .extension()
@@ -342,8 +348,8 @@ pub fn verify_tags(
         if !matches!(pic.mime_type(), Some(MimeType::Jpeg)) {
             return Err("封面不是 JPEG 格式".into());
         }
-        if !is_valid_cover_jpeg(pic.data(), COVER_MAX_SIDE) {
-            return Err("封面不符合 JPEG 500×500 或以下标准".into());
+        if !is_valid_cover_jpeg(pic.data(), cover_max_side.max(1)) {
+            return Err(format!("封面不符合 JPEG 正方形且边长 ≤{} 的标准", cover_max_side.max(1)));
         }
     }
     if expect_lyrics {
@@ -444,7 +450,7 @@ mod tests {
                 year: Some(2003), track: Some(3), disc: Some(1),
             };
             write_tags(&path, &meta, Some(&cover), Some(lyrics), true).unwrap();
-            verify_tags(&path, &meta.title, true, true).unwrap();
+            verify_tags(&path, &meta.title, true, true, COVER_MAX_SIDE).unwrap();
             {
                 let tagged = lofty::read_from_path(&path).unwrap();
                 let tag = tagged.primary_tag().unwrap();
@@ -457,11 +463,39 @@ mod tests {
             }
             // Metadata disabled: all tags stripped, only sanitised lyrics remain.
             write_tags(&path, &meta, None, Some(lyrics), false).unwrap();
-            verify_tags(&path, "", false, true).unwrap();
+            verify_tags(&path, "", false, true, COVER_MAX_SIDE).unwrap();
             // Metadata and embedded lyrics both disabled → tag-free file is valid.
             write_tags(&path, &meta, None, None, false).unwrap();
-            verify_tags(&path, "", false, false).unwrap();
+            verify_tags(&path, "", false, false, COVER_MAX_SIDE).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_quality_cover_can_exceed_500_and_respects_verify_cap() {
+        let dir = std::env::temp_dir().join(format!("musichub-hq-cover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hq.mp3");
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-y".into(), "-hide_banner".into(), "-nostdin".into(), "-loglevel".into(), "error".into(),
+            "-f".into(), "lavfi".into(), "-i".into(), "sine=frequency=440:duration=0.4".into(),
+            "-c:a".into(), "libmp3lame".into(), "-b:a".into(), "128k".into(), "-ar".into(), "44100".into(), "-ac".into(), "2".into(),
+        ];
+        args.push(path.as_os_str().to_os_string());
+        // Use ffmpeg if available; otherwise skip.
+        let Ok(ffmpeg) = crate::media::ffmpeg_path() else { return; };
+        let st = std::process::Command::new(&ffmpeg).args(&args).status().unwrap();
+        assert!(st.success());
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(1200, 1200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        }));
+        let mut jpg = Vec::new();
+        big.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        let meta = SongMeta { title: "HQ".into(), artist: "A".into(), album: "B".into(), year: None, track: None, disc: None };
+        write_tags(&path, &meta, Some(&jpg), None, true).unwrap();
+        verify_tags(&path, "HQ", true, false, HQ_COVER_MAX_SIDE).unwrap();
+        assert!(verify_tags(&path, "HQ", true, false, COVER_MAX_SIDE).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -472,12 +472,50 @@ pub async fn playlists(client: &Client, cred: &QqCred) -> Result<Vec<Value>, Str
     })).collect())
 }
 
-pub async fn playlist_tracks(client: &Client, cred: &QqCred, tid: i64) -> Result<Vec<Value>, String> {
+/// Full QQ Music playlist detail (name / cover / creator / description + songs).
+pub async fn playlist_detail(client: &Client, cred: &QqCred, tid: i64) -> Result<Value, String> {
     let d = call(client, cred, "music.srfDissInfo.DissInfo", "CgiGetDiss", json!({
-        "disstid": tid, "dirid": 0, "tag": false, "song_begin": 0, "song_num": 500, "userinfo": true, "orderlist": true
+        "disstid": tid, "dirid": 0, "tag": true, "song_begin": 0, "song_num": 1000, "userinfo": true, "orderlist": true
     })).await?;
     let list = d["songlist"].as_array().cloned().unwrap_or_default();
-    Ok(list.iter().map(normalize).collect())
+    let songs: Vec<Value> = list.iter().map(normalize).collect();
+    let di = &d["dirinfo"];
+    let text = |v: &Value| v.as_str().unwrap_or("").trim().to_string();
+    let mut name = text(&di["title"]);
+    if name.is_empty() { name = text(&di["dissname"]); }
+    if name.is_empty() { name = text(&d["dissname"]); }
+    if name.is_empty() { name = "歌单".into(); }
+    let mut creator = text(&di["creator"]["nick"]);
+    if creator.is_empty() { creator = text(&di["creator"]["name"]); }
+    if creator.is_empty() { creator = text(&di["nick"]); }
+    if creator.is_empty() { creator = text(&d["nickname"]); }
+    let mut pic = text(&di["picurl"]);
+    if pic.is_empty() { pic = text(&di["logo"]); }
+    if pic.is_empty() { pic = text(&d["picurl"]); }
+    if pic.is_empty() {
+        pic = songs.first().and_then(|s| s["pic"].as_str()).unwrap_or("").to_string();
+    }
+    let mut description = text(&di["desc"]);
+    if description.is_empty() { description = text(&d["desc"]); }
+    let mut song_count = di["songnum"].as_u64().unwrap_or(0) as usize;
+    if songs.len() > song_count { song_count = songs.len(); }
+    Ok(json!({
+        "kind": "playlist",
+        "id": tid,
+        "name": name,
+        "creator": creator,
+        "artist": creator,
+        "pic": pic,
+        "description": description,
+        "song_count": song_count,
+        "songs": songs,
+        "source": "qq",
+    }))
+}
+
+pub async fn playlist_tracks(client: &Client, cred: &QqCred, tid: i64) -> Result<Vec<Value>, String> {
+    let detail = playlist_detail(client, cred, tid).await?;
+    Ok(detail["songs"].as_array().cloned().unwrap_or_default())
 }
 
 fn find_daily_playlist(feed: &Value) -> Option<(String, String)> {
@@ -584,6 +622,7 @@ const QQ_PLAYABLE_LADDER: &[&str] = &[
 ];
 
 fn qq_quality_chain(requested: &str, playable_only: bool) -> Vec<&'static str> {
+    let requested = if requested == "default" || requested.trim().is_empty() { "AI00" } else { requested };
     let mut chain: Vec<&'static str> = Vec::new();
     if playable_only {
         if let Some(code) = QQ_QUALITY_LADDER.iter().find(|c| **c == requested) {
