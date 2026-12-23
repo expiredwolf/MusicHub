@@ -1590,3 +1590,18 @@ html[data-theme="light"] .info-tip-global { background: #fff; color: var(--text)
 .cf-art .cf-img { position: relative; z-index: 0; }
 .cf-art .cf-shade { z-index: 1; }
 .cf-art .cf-now { z-index: 2; }
+
+/* ==================== v1.0.48: full-width settings + true scroll bottom padding ==================== */
+/* Settings content uses the full main content width instead of leaving a blank
+   column on the right in wide windows. */
+.settings-tree { max-width: none; width: 100%; }
+/* Non-library views size to their content so the main container's bottom
+   padding is actually included in the scrollable area; otherwise the last
+   card is flush with the player bar and its bottom edge is clipped. */
+.view.active { flex: 0 0 auto; }
+/* The library page still stretches its two columns to the available height on
+   wide windows (and releases that stretch when the tracks panel is open). */
+@media (min-width: 1121px) {
+  #view-library.active { flex: 1 1 auto; min-height: 0; }
+  #view-library.active.tracks-open { flex: 0 0 auto; }
+}
