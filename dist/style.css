@@ -1234,8 +1234,8 @@ button, .nav-item, .tab, .song-row, .playlist-card, .play-queue-item, .play-cove
 }
 
 .cover-flow-glow {
-  left: 50%; top: 35%; width: min(96vh, 940px); aspect-ratio: 1 / 1;
-  background: none; border-radius: 0; overflow: visible; z-index: auto;
+  left: 50%; top: var(--cf-glow-top, 35%); width: min(88vh, 880px); aspect-ratio: 1 / 1;
+  background: none; border-radius: 0; overflow: visible; z-index: 0;
   opacity: 1; transition: none;
 }
 .cover-flow-glow::before {
@@ -1243,7 +1243,7 @@ button, .nav-item, .tab, .song-row, .playlist-card, .play-queue-item, .play-cove
   /* Keep the ramp linear all the way to zero and finish it well inside the
      layer (88%) so the low-alpha tail never stretches into visible colour
      bands on dark backgrounds.  A smaller blur feathers the edge tightly. */
-  background: radial-gradient(circle,
+  background: radial-gradient(circle closest-side,
     rgba(var(--cf-rgb), .44) 0%,
     rgba(var(--cf-rgb), .395) 9%,
     rgba(var(--cf-rgb), .35) 18%,
@@ -1268,8 +1268,8 @@ button, .nav-item, .tab, .song-row, .playlist-card, .play-queue-item, .play-cove
   background-size: 140px 140px;
   opacity: .14;
   mix-blend-mode: overlay;
-  -webkit-mask-image: radial-gradient(circle, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 74%, transparent 92%);
-  mask-image: radial-gradient(circle, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 74%, transparent 92%);
+  -webkit-mask-image: radial-gradient(circle closest-side, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 76%, transparent 92%);
+  mask-image: radial-gradient(circle closest-side, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 76%, transparent 92%);
   pointer-events: none;
 }
 .cf-halo {

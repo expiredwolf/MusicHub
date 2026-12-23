@@ -217,7 +217,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.46');
+  const display = formatAppVersion(v || '1.0.47');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -3482,6 +3482,13 @@ function layoutCoverFlow() {
   const stageH = stage.clientHeight || Math.max(120, vh - topH);
   const stageTop = stage.offsetTop || topH;
   const trackTop = stageTop + stageH * 0.35;
+  // The glow is a direct child of .cover-flow (not the clipped stage), so set
+  // its center to the cover track center; otherwise the stage top would cut it.
+  const glow = $('coverFlowGlow');
+  if (glow) {
+    glow.style.top = Math.round(trackTop) + 'px';
+    glow.style.setProperty('--cf-glow-top', Math.round(trackTop) + 'px');
+  }
   // Reserve room below the cover for the title / artist / lyric block so the
   // song title can never overlap the album cover at any window size.
   const footerMin = vh < 600 ? 104 : (vh < 760 ? 122 : 142);

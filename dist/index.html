@@ -404,7 +404,7 @@
         <div class="song-meta" id="settingsNote"></div>
       </div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.46</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.47</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -603,6 +603,7 @@
     <div class="play-queue-list" id="playQueueList"></div>
   </aside>
   <div class="cover-flow hidden" id="coverFlow" aria-label="Cover Flow">
+    <div class="cover-flow-glow" id="coverFlowGlow" aria-hidden="true"></div>
     <div class="cover-flow-top">
       <button class="play-icon-btn" onclick="closeCoverFlow()" title="返回" data-i18n-title="返回" aria-label="返回" data-i18n-aria-label="返回"><morph-icon data-icon="chevron-left" data-size="22" data-stroke="2"></morph-icon></button>
       <div class="cover-flow-heading">
@@ -612,7 +613,6 @@
       <button class="play-icon-btn cover-flow-download" id="coverFlowDownload" onclick="coverFlowDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲" aria-label="下载当前歌曲" data-i18n-aria-label="下载当前歌曲"><morph-icon data-icon="download" data-size="18" data-stroke="1.9"></morph-icon></button>
     </div>
     <div class="cover-flow-stage" id="coverFlowStage">
-      <div class="cover-flow-glow" id="coverFlowGlow" aria-hidden="true"></div>
       <div class="cover-flow-track" id="coverFlowTrack"></div>
     </div>
     <button class="cover-flow-nav prev" id="coverFlowPrev" onclick="stepCoverFlow(-1)" title="上一张封面" data-i18n-title="上一张封面" aria-label="上一张封面" data-i18n-aria-label="上一张封面"><morph-icon data-icon="chevron-left" data-size="24" data-stroke="2"></morph-icon></button>
