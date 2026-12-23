@@ -90,15 +90,6 @@
 
     <!-- SEARCH -->
     <section class="view" id="view-search">
-      <div class="tabs platform-tabs hidden" id="searchPlatformTabs">
-        <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
-        <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
-      </div>
-      <div class="tabs sub-tabs hidden" id="searchTypeTabs">
-        <button class="tab active" data-type="song" data-i18n="单曲">单曲</button>
-        <button class="tab" data-type="album" data-i18n="专辑">专辑</button>
-        <button class="tab" data-type="artist" data-i18n="艺术家">艺术家</button>
-      </div>
       <div class="panel search-panel">
         <div class="search-row">
           <input id="searchInput" class="input input-lg" placeholder="搜索歌曲、专辑、艺术家…  也可以粘贴歌曲链接 / ID" data-i18n-placeholder="搜索歌曲、专辑、艺术家…  也可以粘贴歌曲链接 / ID">
@@ -106,6 +97,15 @@
           <button class="btn btn-ghost" onclick="parseLink()" data-i18n="解析链接">解析链接</button>
         </div>
         <div class="muted small" id="searchStatus" data-i18n="下载音质、元数据、歌词及保存目录请在「设置」中配置">下载音质、元数据、歌词及保存目录请在「设置」中配置</div>
+      </div>
+      <div class="tabs platform-tabs search-tabs-after hidden" id="searchPlatformTabs">
+        <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
+        <button class="tab" data-platform="qq" data-i18n="QQ 音乐">QQ 音乐</button>
+      </div>
+      <div class="tabs sub-tabs search-tabs-after hidden" id="searchTypeTabs">
+        <button class="tab active" data-type="song" data-i18n="单曲">单曲</button>
+        <button class="tab" data-type="album" data-i18n="专辑">专辑</button>
+        <button class="tab" data-type="artist" data-i18n="艺术家">艺术家</button>
       </div>
       <div id="searchDetail" class="panel search-detail hidden">
         <div class="search-detail-head">
@@ -366,7 +366,9 @@
               <div class="settings-row">
                 <label class="settings-row-label" for="setLanguage" data-i18n="显示语言">显示语言</label>
                 <select id="setLanguage" class="select settings-control" onchange="onLanguageChange()">
+                  <option value="auto" data-i18n="跟随系统">跟随系统</option>
                   <option value="zh">简体中文</option>
+                  <option value="zh-Hant">繁體中文</option>
                   <option value="en">English</option>
                 </select>
               </div>
@@ -377,6 +379,15 @@
                   <option value="on">开启</option>
                   <option value="off">关闭</option>
                 </select>
+              </div>
+              <div class="settings-row settings-row-top">
+                <div class="settings-row-text">
+                  <div class="settings-row-title-line">
+                    <label class="settings-row-label" for="setProgressiveCover" data-i18n="渐显封面">渐显封面</label>
+                    <span class="info-tip" tabindex="0"><morph-icon data-icon="info" data-size="14" data-stroke="2"></morph-icon><span class="info-tip-pop" data-i18n="先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果">先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果</span></span>
+                  </div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setProgressiveCover"><span class="switch-slider"></span></label>
               </div>
               <div class="settings-row">
                 <label class="settings-row-label" for="setSpectrumEnabled" data-i18n="实时频谱显示">实时频谱显示</label>
@@ -393,7 +404,7 @@
         <div class="song-meta" id="settingsNote"></div>
       </div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.45</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.46</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
     </section>
 
@@ -540,6 +551,7 @@
       <div class="play-cover-wrap clickable" id="playCoverWrap" onclick="openCoverFlow()" role="button" tabindex="0" title="Cover Flow" aria-label="Cover Flow" data-i18n-aria-label="Cover Flow">
         <div class="play-cover-frame" id="playCoverFrame">
           <img id="playCover" class="play-cover" alt="">
+          <img id="playCoverHi" class="play-cover play-cover-hi" alt="">
           <div class="play-cover-fallback" id="playCoverFallback"><morph-icon data-icon="music-2" data-size="58" data-stroke="1.4"></morph-icon></div>
           <span class="play-cover-hint" data-i18n="Cover Flow">Cover Flow</span>
         </div>
@@ -615,6 +627,7 @@
 </div>
 <audio id="audio"></audio>
 <div id="toast" class="toast hidden"></div>
+<div id="infoTipPop" class="info-tip-global" role="tooltip"></div>
 <script src="i18n.js"></script>
 <script src="vendor/icons.js"></script>
 <script type="module">

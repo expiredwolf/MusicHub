@@ -1234,52 +1234,60 @@ button, .nav-item, .tab, .song-row, .playlist-card, .play-queue-item, .play-cove
 }
 
 .cover-flow-glow {
-  left: 50%; top: 35%; width: min(96vh, 920px); aspect-ratio: 1 / 1;
+  left: 50%; top: 35%; width: min(96vh, 940px); aspect-ratio: 1 / 1;
   background: none; border-radius: 0; overflow: visible; z-index: auto;
   opacity: 1; transition: none;
 }
 .cover-flow-glow::before {
-  content: ""; position: absolute; inset: 4%; border-radius: 50%;
+  content: ""; position: absolute; inset: 5%; border-radius: 50%;
+  /* Keep the ramp linear all the way to zero and finish it well inside the
+     layer (88%) so the low-alpha tail never stretches into visible colour
+     bands on dark backgrounds.  A smaller blur feathers the edge tightly. */
   background: radial-gradient(circle,
-    rgba(var(--cf-rgb), .46) 0%,
-    rgba(var(--cf-rgb), .425) 7%,
-    rgba(var(--cf-rgb), .39) 14%,
-    rgba(var(--cf-rgb), .35) 21%,
-    rgba(var(--cf-rgb), .31) 28%,
-    rgba(var(--cf-rgb), .27) 35%,
-    rgba(var(--cf-rgb), .23) 42%,
-    rgba(var(--cf-rgb), .195) 48%,
-    rgba(var(--cf-rgb), .16) 54%,
-    rgba(var(--cf-rgb), .125) 60%,
-    rgba(var(--cf-rgb), .095) 66%,
-    rgba(var(--cf-rgb), .068) 72%,
-    rgba(var(--cf-rgb), .045) 77%,
-    rgba(var(--cf-rgb), .026) 82%,
-    rgba(var(--cf-rgb), .012) 87%,
-    rgba(var(--cf-rgb), .004) 91%,
-    rgba(var(--cf-rgb), 0) 95%);
-  filter: blur(36px);
-  -webkit-filter: blur(36px);
-  transform: scale(1.05);
+    rgba(var(--cf-rgb), .44) 0%,
+    rgba(var(--cf-rgb), .395) 9%,
+    rgba(var(--cf-rgb), .35) 18%,
+    rgba(var(--cf-rgb), .305) 27%,
+    rgba(var(--cf-rgb), .26) 36%,
+    rgba(var(--cf-rgb), .215) 45%,
+    rgba(var(--cf-rgb), .17) 54%,
+    rgba(var(--cf-rgb), .125) 63%,
+    rgba(var(--cf-rgb), .08) 72%,
+    rgba(var(--cf-rgb), .04) 80%,
+    rgba(var(--cf-rgb), .015) 85%,
+    rgba(var(--cf-rgb), 0) 88%);
+  filter: blur(22px);
+  -webkit-filter: blur(22px);
+  transform: none;
   will-change: filter;
 }
+/* Fine film grain dithers the remaining 8-bit alpha steps. */
+.cover-flow-glow::after {
+  content: ""; position: absolute; inset: 7%; border-radius: 50%;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch' seed='11'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 140px 140px;
+  opacity: .14;
+  mix-blend-mode: overlay;
+  -webkit-mask-image: radial-gradient(circle, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 74%, transparent 92%);
+  mask-image: radial-gradient(circle, #000 0%, rgba(0,0,0,.9) 48%, rgba(0,0,0,.45) 74%, transparent 92%);
+  pointer-events: none;
+}
 .cf-halo {
-  inset: -30px; border-radius: 44px;
+  inset: -24px; border-radius: 40px;
   background: radial-gradient(ellipse at center,
-    rgba(var(--cf-rgb), .60) 0%,
-    rgba(var(--cf-rgb), .52) 10%,
-    rgba(var(--cf-rgb), .45) 20%,
-    rgba(var(--cf-rgb), .37) 30%,
-    rgba(var(--cf-rgb), .29) 40%,
-    rgba(var(--cf-rgb), .21) 49%,
-    rgba(var(--cf-rgb), .145) 57%,
-    rgba(var(--cf-rgb), .09) 65%,
-    rgba(var(--cf-rgb), .05) 72%,
-    rgba(var(--cf-rgb), .022) 79%,
-    rgba(var(--cf-rgb), .008) 85%,
-    rgba(var(--cf-rgb), 0) 92%);
-  filter: blur(16px);
-  -webkit-filter: blur(16px);
+    rgba(var(--cf-rgb), .62) 0%,
+    rgba(var(--cf-rgb), .54) 10%,
+    rgba(var(--cf-rgb), .46) 20%,
+    rgba(var(--cf-rgb), .38) 30%,
+    rgba(var(--cf-rgb), .30) 40%,
+    rgba(var(--cf-rgb), .23) 50%,
+    rgba(var(--cf-rgb), .16) 60%,
+    rgba(var(--cf-rgb), .095) 69%,
+    rgba(var(--cf-rgb), .045) 77%,
+    rgba(var(--cf-rgb), .014) 83%,
+    rgba(var(--cf-rgb), 0) 87%);
+  filter: blur(10px);
+  -webkit-filter: blur(10px);
   transition: opacity .34s ease;
 }
 
@@ -1495,3 +1503,90 @@ html[data-theme="light"] .cover-flow-lyric .cf-lyric-word.singing { color: var(-
   .sidebar { padding-top: 44px; }
   .main { padding-top: 42px; }
 }
+
+/* ==================== v1.0.46: layout viewport, cover flow, tooltips, playlists, progress covers ==================== */
+:root { --titlebar-h: 34px; }
+/* Scrollable content viewport sits strictly below the custom titlebar and above
+   the fixed player bar (the green area), never under those bars. */
+.main {
+  margin-top: var(--titlebar-h);
+  height: calc(100vh - var(--titlebar-h) - var(--player-h));
+  height: calc(100dvh - var(--titlebar-h) - var(--player-h));
+  padding-top: 16px;
+  padding-bottom: 22px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+@media (max-width: 680px) {
+  .app { padding-top: var(--titlebar-h); box-sizing: border-box; }
+  .sidebar { padding-top: 8px; }
+  .main {
+    flex: 0 0 auto;
+    margin-top: 0;
+    height: calc(100vh - var(--titlebar-h) - 54px - var(--player-h));
+    height: calc(100dvh - var(--titlebar-h) - 54px - var(--player-h));
+    padding-top: 12px;
+    padding-bottom: 14px;
+  }
+}
+
+/* Search: platform + category tabs appear below the search box after searching. */
+.search-tabs-after { margin-top: 14px; margin-bottom: 14px; }
+.search-panel + .search-tabs-after { margin-top: 0; }
+
+/* Info tooltips: source text stays in the DOM for i18n; the visible tooltip is
+   a single fixed-position layer appended to <body> so it is never clipped or
+   misaligned by cards/scroll containers. */
+.info-tip-pop { display: none !important; }
+.info-tip { cursor: pointer; }
+.info-tip-global {
+  position: fixed; left: 0; top: 0; z-index: 20000; display: none;
+  width: max-content; max-width: min(300px, calc(100vw - 16px));
+  padding: 10px 12px; border-radius: 12px; background: #1b1d26; color: #eef0f5;
+  border: 1px solid var(--border); box-shadow: 0 14px 34px rgba(0,0,0,.35);
+  font-size: 12px; line-height: 1.55; font-weight: 400; text-align: left;
+  white-space: normal; pointer-events: none;
+}
+.info-tip-global.show { display: block; }
+html[data-theme="light"] .info-tip-global { background: #fff; color: var(--text); box-shadow: 0 14px 34px rgba(20,24,40,.2); }
+
+/* Cover Flow: top bar (back + title/count) and prev/next arrows follow the same
+   mouse-activity auto-hide rule as the download button (idle ~2.6s hides all). */
+.cover-flow-top {
+  opacity: 0; transform: translateY(-4px); pointer-events: none;
+  transition: opacity .22s ease, transform .22s ease;
+}
+.cover-flow.cf-mouse-active .cover-flow-top { opacity: 1; transform: none; pointer-events: auto; }
+/* Hidden top-bar controls must not remain clickable through the faded bar
+   (some buttons compute pointer-events: auto on their own). */
+.cover-flow-top * { pointer-events: none; }
+.cover-flow.cf-mouse-active .cover-flow-top * { pointer-events: auto; }
+.cover-flow.cf-mouse-active .cover-flow-download { pointer-events: auto; }
+.cover-flow-nav {
+  opacity: 0; pointer-events: none;
+  transition: opacity .22s ease, background .15s ease;
+}
+.cover-flow.cf-mouse-active .cover-flow-nav { opacity: 1; pointer-events: auto; }
+.cover-flow.cf-mouse-active .cover-flow-nav:disabled { opacity: .22; pointer-events: none; }
+@media (hover: none), (pointer: coarse) {
+  .cover-flow.cf-mouse-active .cover-flow-top,
+  .cover-flow.cf-mouse-active .cover-flow-nav { opacity: 0; pointer-events: none; }
+}
+.cover-flow-footer { transition: top .18s ease; }
+
+/* Playlist groups: NetEase created vs collected playlists. */
+.playlist-groups { display: flex; flex-direction: column; gap: 14px; max-height: 590px; overflow-y: auto; padding-right: 4px; }
+.playlist-group-title { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 650; color: var(--muted); margin: 2px 0 8px; letter-spacing: .2px; }
+.playlist-group-title span { font-weight: 500; opacity: .8; }
+.playlist-groups .playlist-grid { max-height: none; overflow: visible; padding-right: 0; }
+.playlist-group-empty { font-size: 12px; color: var(--muted); padding: 8px 10px; border: 1px dashed var(--border); border-radius: 12px; }
+
+/* Progressive cover layers. */
+.play-cover-hi { position: absolute; inset: 0; z-index: 1; opacity: 0; transition: opacity .36s ease; pointer-events: none; }
+.play-cover-hi.is-visible { opacity: 1; }
+.cf-img-hi { position: absolute; inset: 0; z-index: 0; opacity: 0; transition: opacity .36s ease; }
+.cf-item.cf-img-hi-ready .cf-img-hi { opacity: 1; }
+.cf-art .cf-fallback { z-index: 0; }
+.cf-art .cf-img { position: relative; z-index: 0; }
+.cf-art .cf-shade { z-index: 1; }
+.cf-art .cf-now { z-index: 2; }

@@ -738,23 +738,89 @@ pub async fn liked_songs(client: &Client, uid: i64, cookie: &str) -> Result<Vec<
     Ok(bundle["liked"].as_array().cloned().unwrap_or_default())
 }
 
-pub async fn playlists(client: &Client, uid: i64, cookie: &str) -> Result<Vec<Value>, String> {
-    let builder = client
-        .get("https://music.163.com/api/user/playlist")
-        .headers(base_headers(cookie))
-        .query(&[("uid", uid.to_string()), ("limit", "1000".into()), ("offset", "0".into())]);
-    let resp = send_retry(builder, "获取歌单列表失败").await?;
-    let data: Value = resp.json().await.map_err(|e| format!("解析歌单列表失败: {e}"))?;
-    let arr = data["playlist"].as_array().cloned().unwrap_or_default();
-    Ok(arr.into_iter().map(|p| json!({
+fn map_playlist_item(p: &Value) -> Value {
+    json!({
         "id": p["id"],
         "name": p["name"],
         "cover": p["coverImgUrl"],
         "creator": p["creator"]["nickname"],
         "count": p["trackCount"],
-        "subscribed": p["subscribed"],
+        "subscribed": p["subscribed"].as_bool().unwrap_or(false),
         "special": p["specialType"],
-    })).collect())
+    })
+}
+
+fn append_playlist_items(out: &mut Vec<Value>, seen: &mut std::collections::HashSet<i64>, items: &[Value]) -> usize {
+    let mut added = 0;
+    for p in items {
+        let id = p["id"].as_i64().unwrap_or(0);
+        if id > 0 && seen.insert(id) {
+            out.push(map_playlist_item(p));
+            added += 1;
+        }
+    }
+    added
+}
+
+/// User playlists: both created and collected (subscribed) playlists.
+/// The weapi endpoint normally returns both; additionally query the legacy API
+/// with `includeSubscribed=true` and merge the results so collected playlists
+/// are never dropped.
+pub async fn playlists(client: &Client, uid: i64, cookie: &str) -> Result<Vec<Value>, String> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut last_err = String::new();
+    let mut ok_any = false;
+
+    // 1) weapi user/playlist (created + subscribed), paged.
+    for offset in [0i64, 1000] {
+        let payload = json!({
+            "uid": uid, "limit": 1000, "offset": offset,
+            "includeVideo": true, "includeSubscribed": true,
+        });
+        match weapi_post(client, "user/playlist", &payload, cookie).await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(data) => {
+                    if data["code"].as_i64().is_some_and(|c| c != 200) {
+                        last_err = format!("获取歌单列表失败: {}", data["msg"].as_str().or(data["message"].as_str()).unwrap_or("未知错误"));
+                    } else {
+                        ok_any = true;
+                        let arr = data["playlist"].as_array().cloned().unwrap_or_default();
+                        let added = append_playlist_items(&mut out, &mut seen, &arr);
+                        if added == 0 || data["more"].as_bool() != Some(true) { break; }
+                    }
+                }
+                Err(e) => last_err = format!("解析歌单列表失败: {e}"),
+            },
+            Err(e) => last_err = e,
+        }
+    }
+
+    // 2) Legacy endpoint explicitly requesting subscribed playlists, merged in.
+    let builder = client
+        .get("https://music.163.com/api/user/playlist")
+        .headers(base_headers(cookie))
+        .query(&[
+            ("uid", uid.to_string()),
+            ("limit", "1000".into()),
+            ("offset", "0".into()),
+            ("includeSubscribed", "true".into()),
+        ]);
+    if let Ok(resp) = send_retry(builder, "获取歌单列表失败").await {
+        if let Ok(data) = resp.json::<Value>().await {
+            if !data["code"].as_i64().is_some_and(|c| c != 200) {
+                ok_any = true;
+                let arr = data["playlist"].as_array().cloned().unwrap_or_default();
+                append_playlist_items(&mut out, &mut seen, &arr);
+            }
+        }
+    }
+
+    if ok_any {
+        Ok(out)
+    } else {
+        Err(if last_err.is_empty() { "获取歌单列表失败".into() } else { last_err })
+    }
 }
 
 /// Full playlist detail (name / cover / creator / description + complete song list).

@@ -30,6 +30,7 @@ OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\MusicHub"
 InstallDirRegKey HKCU "Software\MusicHub" "InstallDir"
 RequestExecutionLevel user
+ManifestDPIAware true
 Icon "${ICON}"
 UninstallIcon "${ICON}"
 SetCompressor /SOLID zlib

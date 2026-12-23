@@ -1303,8 +1303,13 @@ struct Settings {
     device_preset: String,
     /// "system" | "dark" | "light"
     theme: String,
+    /// Fade-in / progressive cover loading: show low-resolution cover first,
+    /// then gradually load and fade in the high-resolution cover.
+    progressive_cover: bool,
     /// One-time migration revision (2 = v1.0.44 quality defaults applied).
     quality_rev: u32,
+    /// One-time migration revision for language (2 = v1.0.46 auto language).
+    language_rev: u32,
     netease_dir: String,
     qq_dir: String,
     netease_naming: String,
@@ -1333,14 +1338,16 @@ impl Default for Settings {
             lyrics_translation: "none".into(),
             device_preset: "default".into(),
             theme: "system".into(),
+            progressive_cover: true,
             quality_rev: 2,
+            language_rev: 2,
             netease_dir: default_netease_dir(),
             qq_dir: default_qq_dir(),
             netease_naming: default_naming(),
             qq_naming: default_naming(),
             netease_last_valid_dir: String::new(),
             qq_last_valid_dir: String::new(),
-            language: "zh".into(),
+            language: "auto".into(),
             coverflow_lyrics: "auto".into(),
             spectrum_enabled: true,
             auto_number: false,
@@ -1366,7 +1373,9 @@ fn validate_settings(s: &mut Settings) -> bool {
     if !matches!(s.device_preset.as_str(), "default" | "mp3" | "pen") { s.device_preset = "default".into(); changed = true; }
     if !matches!(s.cover_limit, 0 | 300 | 500) { s.cover_limit = tagger::COVER_MAX_SIDE; changed = true; }
     if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
+    if !matches!(s.language.as_str(), "auto" | "zh" | "zh-Hant" | "en") { s.language = "auto".into(); changed = true; }
     if s.quality_rev < 2 { s.quality_rev = 2; changed = true; }
+    if s.language_rev < 2 { s.language_rev = 2; changed = true; }
     changed
 }
 
@@ -1427,6 +1436,15 @@ fn load_settings() -> Settings {
                 if !o.contains_key("channels") { o.insert("channels".into(), json!("original")); changed = true; }
                 if !o.contains_key("device_preset") { o.insert("device_preset".into(), json!("default")); changed = true; }
                 if !o.contains_key("theme") { o.insert("theme".into(), json!("system")); changed = true; }
+                if !o.contains_key("progressive_cover") { o.insert("progressive_cover".into(), json!(true)); changed = true; }
+                // One-time migration: existing saved language choices switch to
+                // automatic Windows display-language adaptation.
+                let lang_rev = o.get("language_rev").and_then(|x| x.as_u64()).unwrap_or(1);
+                if lang_rev < 2 {
+                    o.insert("language".into(), json!("auto"));
+                    o.insert("language_rev".into(), json!(2));
+                    changed = true;
+                }
             }
             serde_json::from_value::<Settings>(v).ok()
         })
@@ -1472,6 +1490,47 @@ fn settings_path() -> PathBuf {
 #[tauri::command]
 fn app_version() -> String { env!("CARGO_PKG_VERSION").to_string() }
 
+/// Windows display language → UI language: Simplified Chinese ("zh"),
+/// Traditional Chinese ("zh-Hant"), everything else → English ("en").
+#[tauri::command]
+fn system_language() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultLocaleName(lpLocaleName: *mut u16, cchLocaleName: i32) -> i32;
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let mut buf = [0u16; 85];
+        let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 1 {
+            let name = String::from_utf16_lossy(&buf[..(n as usize - 1)]);
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("zh") {
+                if lower.contains("hant")
+                    || lower.starts_with("zh-tw")
+                    || lower.starts_with("zh-hk")
+                    || lower.starts_with("zh-mo")
+                {
+                    return "zh-Hant".into();
+                }
+                return "zh".into();
+            }
+            return "en".into();
+        }
+        let langid = unsafe { GetUserDefaultUILanguage() };
+        if (langid & 0x3ff) == 0x04 {
+            let sub = (langid >> 10) & 0x3f;
+            return if matches!(sub, 0x01 | 0x03 | 0x05) { "zh-Hant".into() } else { "zh".into() };
+        }
+        "en".into()
+    }
+    #[cfg(not(windows))]
+    {
+        "en".into()
+    }
+}
+
 #[tauri::command]
 fn get_settings() -> Settings { load_settings() }
 
@@ -1500,7 +1559,6 @@ fn save_settings(mut settings: Settings) -> Result<Settings, String> {
     if settings.qq_dir.trim().is_empty() { settings.qq_dir = default_qq_dir(); }
     if settings.netease_naming.trim().is_empty() { settings.netease_naming = default_naming(); }
     if settings.qq_naming.trim().is_empty() { settings.qq_naming = default_naming(); }
-    if settings.language != "en" { settings.language = "zh".into(); }
     validate_settings(&mut settings);
     // The UI does not edit last-valid paths; preserve them across saves.
     if settings.netease_last_valid_dir.trim().is_empty() { settings.netease_last_valid_dir = existing.netease_last_valid_dir; }
@@ -4388,7 +4446,7 @@ fn main() {
             get_liked, get_playlists, get_ne_library, ne_set_like, get_playlist_tracks, get_daily, search_songs, resolve_song, resolve_link,
             search_albums, search_artists, album_detail, artist_detail,
             download_song, cancel_download, pause_download, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
-            begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version, pick_folder,
+            begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version, system_language, pick_folder,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
             qq_search_albums, qq_search_artists, qq_album_detail, qq_artist_detail,
             qq_login_start, qq_login_poll, export_cookie_bundle, import_cookie_bundle

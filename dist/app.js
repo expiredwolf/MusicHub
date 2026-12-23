@@ -217,7 +217,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.45');
+  const display = formatAppVersion(v || '1.0.46');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -239,11 +239,14 @@ function applyStaticI18n(root = document) {
   if (note) note.innerHTML = tr(SETTINGS_NOTE_KEY);
   // The Cover Flow lyric mode options use the same Chinese words as other UI
   // strings ("关闭" = Close), so translate them contextually here.
-  const en = state.language === 'en';
+  const L = state.language;
+  const optAuto = L === 'en' ? 'Auto' : L === 'zh-Hant' ? '自動' : '自动';
+  const optOn = L === 'en' ? 'On' : L === 'zh-Hant' ? '開啟' : '开启';
+  const optOff = L === 'en' ? 'Off' : L === 'zh-Hant' ? '關閉' : '关闭';
   const optLabels = [
-    ['#setCoverflowLyrics', { auto: en ? 'Auto' : '自动', on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
-    ['#setSpectrumEnabled', { on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
-    ['#setAutoNumber', { on: en ? 'On' : '开启', off: en ? 'Off' : '关闭' }],
+    ['#setCoverflowLyrics', { auto: optAuto, on: optOn, off: optOff }],
+    ['#setSpectrumEnabled', { on: optOn, off: optOff }],
+    ['#setAutoNumber', { on: optOn, off: optOff }],
   ];
   for (const [sel, labels] of optLabels) {
     document.querySelectorAll(sel + ' option').forEach(opt => {
@@ -285,10 +288,26 @@ function refreshSearchTexts() {
     if (status) status.textContent = data.kind === 'album' ? tr('找到 {n} 张专辑', { n: data.items.length }) : tr('找到 {n} 位艺术家', { n: data.items.length });
   }
 }
+function normalizeLangPref(v) {
+  return ['auto', 'zh', 'zh-Hant', 'en'].includes(v) ? v : 'auto';
+}
+async function resolveEffectiveLanguage(pref) {
+  const p = normalizeLangPref(pref);
+  if (p === 'zh' || p === 'zh-Hant' || p === 'en') return p;
+  if (!state.systemLanguage) {
+    try { state.systemLanguage = await invoke('system_language'); } catch (_) { state.systemLanguage = 'zh'; }
+    if (!['zh', 'zh-Hant', 'en'].includes(state.systemLanguage)) state.systemLanguage = 'en';
+  }
+  return state.systemLanguage;
+}
+function documentLangCode(lang) {
+  return lang === 'en' ? 'en' : lang === 'zh-Hant' ? 'zh-TW' : 'zh-CN';
+}
 function applyLanguage(lang, opts = {}) {
-  state.language = lang === 'en' ? 'en' : 'zh';
+  state.language = (lang === 'en' || lang === 'zh-Hant') ? lang : 'zh';
   I18N.setLang(state.language);
-  document.documentElement.lang = state.language === 'en' ? 'en' : 'zh-CN';
+  document.documentElement.lang = documentLangCode(state.language);
+  closeInfoTip();
   applyStaticI18n();
   // Topbar title/subtitle
   const [title, sub] = viewMetaFor(state.view);
@@ -296,7 +315,7 @@ function applyLanguage(lang, opts = {}) {
   $('viewSub').textContent = sub;
   // Settings language selector + platform labels
   const langSel = $('setLanguage');
-  if (langSel) langSel.value = state.language;
+  if (langSel) langSel.value = normalizeLangPref(state.settings && state.settings.language);
   // Sidebar, hero and top account button
   renderAccountArea();
   // Version footer / about
@@ -349,11 +368,113 @@ function reRenderOpenPlaylistTracks() {
   $('playlistTracksSub').textContent = tr('{n} 首', { n: songs.length });
 }
 async function onLanguageChange() {
-  const lang = $('setLanguage') && $('setLanguage').value === 'en' ? 'en' : 'zh';
+  const pref = normalizeLangPref($('setLanguage') ? $('setLanguage').value : 'auto');
   state.settings = state.settings || {};
-  state.settings.language = lang;
-  applyLanguage(lang);
+  state.settings.language = pref;
+  const eff = await resolveEffectiveLanguage(pref);
+  applyLanguage(eff);
   await autoSaveSettings(true);
+}
+
+// ==================== Info tooltip (fixed global layer) ====================
+let activeInfoTip = null;
+let activeInfoTipPinned = false;
+function infoTipText(tip) {
+  if (!tip) return '';
+  const src = tip.querySelector('.info-tip-pop');
+  return (src ? src.textContent : (tip.dataset.tip || '')).trim();
+}
+function positionInfoTip(tip) {
+  const pop = $('infoTipPop');
+  if (!pop || !tip) return;
+  const margin = 8;
+  const r = tip.getBoundingClientRect();
+  const pw = pop.offsetWidth || 260;
+  const ph = pop.offsetHeight || 48;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 768;
+  let left = r.left + r.width / 2 - pw / 2;
+  left = Math.max(margin, Math.min(left, vw - pw - margin));
+  let top = r.bottom + 8;
+  if (top + ph > vh - margin) top = r.top - ph - 8;
+  top = Math.max(margin, Math.min(top, vh - ph - margin));
+  pop.style.left = Math.round(left) + 'px';
+  pop.style.top = Math.round(top) + 'px';
+}
+function closeInfoTip() {
+  const pop = $('infoTipPop');
+  if (pop) { pop.classList.remove('show'); pop.textContent = ''; pop.style.left = ''; pop.style.top = ''; }
+  if (activeInfoTip) activeInfoTip.setAttribute('aria-expanded', 'false');
+  activeInfoTip = null;
+  activeInfoTipPinned = false;
+}
+function openInfoTip(tip, pinned) {
+  if (!tip) return;
+  const pop = $('infoTipPop');
+  if (!pop) return;
+  const text = infoTipText(tip);
+  if (!text) return;
+  if (activeInfoTip && activeInfoTip !== tip) activeInfoTip.setAttribute('aria-expanded', 'false');
+  activeInfoTip = tip;
+  activeInfoTipPinned = !!pinned;
+  tip.setAttribute('aria-expanded', 'true');
+  pop.textContent = text;
+  pop.classList.add('show');
+  positionInfoTip(tip);
+}
+function initInfoTips(root = document) {
+  root.querySelectorAll('.info-tip').forEach(tip => {
+    if (tip.dataset.tipBound) return;
+    tip.dataset.tipBound = '1';
+    tip.setAttribute('role', 'button');
+    tip.setAttribute('aria-expanded', 'false');
+    const canHover = () => { try { return window.matchMedia('(hover: hover) and (pointer: fine)').matches; } catch (_) { return true; } };
+    tip.addEventListener('mouseenter', () => {
+      if (!canHover()) return;
+      if (activeInfoTip && activeInfoTip !== tip && activeInfoTipPinned) return;
+      openInfoTip(tip, false);
+    });
+    tip.addEventListener('mouseleave', () => {
+      if (canHover() && activeInfoTip === tip && !activeInfoTipPinned) closeInfoTip();
+    });
+    tip.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeInfoTip === tip && activeInfoTipPinned) closeInfoTip();
+      else openInfoTip(tip, true);
+    });
+    tip.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeInfoTip === tip && activeInfoTipPinned) closeInfoTip();
+        else openInfoTip(tip, true);
+      }
+    });
+  });
+}
+let infoTooltipGlobalBound = false;
+function initInfoTooltipSystem() {
+  initInfoTips(document);
+  if (infoTooltipGlobalBound) return;
+  infoTooltipGlobalBound = true;
+  // Any interaction outside the active (i) icon dismisses the tooltip:
+  // clicks/taps, scrolling, wheel, touch swipe/drag, window resize, Esc.
+  document.addEventListener('pointerdown', (e) => {
+    if (!activeInfoTip) return;
+    if (e.target && e.target.closest && e.target.closest('.info-tip')) return;
+    closeInfoTip();
+  }, { capture: true, passive: true });
+  document.addEventListener('wheel', () => { if (activeInfoTip) closeInfoTip(); }, { capture: true, passive: true });
+  document.addEventListener('touchstart', (e) => {
+    if (!activeInfoTip) return;
+    if (e.target && e.target.closest && e.target.closest('.info-tip')) return;
+    closeInfoTip();
+  }, { capture: true, passive: true });
+  document.addEventListener('touchmove', () => { if (activeInfoTip) closeInfoTip(); }, { capture: true, passive: true });
+  document.addEventListener('scroll', () => { if (activeInfoTip) closeInfoTip(); }, { capture: true, passive: true });
+  window.addEventListener('resize', () => { if (activeInfoTip) closeInfoTip(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && activeInfoTip) closeInfoTip(); }, true);
 }
 
 // ==================== Morphicons ====================
@@ -1094,17 +1215,31 @@ function renderLibraryData(data) {
   const cards = $('playlistCards');
   renderSongs(likedEl, data.liked, tr('还没有喜欢的歌曲'));
   $('likedSub').textContent = tr('共 {n} 首 · {platform}', { n: data.liked.length, platform: platform === 'qq' ? tr('QQ 音乐') : tr('网易云音乐') });
+  const playlistCardHtml = (p) => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
+      ${p.cover ? `<img class="lazy-cover" alt="" data-cover-src="${esc(p.cover)}" decoding="async">` : '<div class="song-cover"></div>'}
+      <div style="min-width:0"><div class="playlist-name">${esc(p.name)}</div><div class="playlist-sub">${esc(tr('{creator} · {count} 首', { creator: p.creator || '', count: p.count }))}${p.subscribed ? tr(' · 收藏') : ''}</div></div>
+    </button>`;
   $('playlistSub').textContent = tr('共 {n} 个歌单', { n: data.lists.length });
   if (!data.lists.length) {
     cards.className = 'playlist-grid empty-state';
     cards.innerHTML = tr('暂无歌单');
     setupLazyCovers(cards);
+  } else if (platform === 'ne') {
+    const created = data.lists.filter(p => !p.subscribed);
+    const collected = data.lists.filter(p => !!p.subscribed);
+    cards.className = 'playlist-groups';
+    cards.innerHTML = `<section class="playlist-group">
+        <div class="playlist-group-title">${esc(tr('创建的歌单'))}<span>${created.length}</span></div>
+        ${created.length ? `<div class="playlist-grid">${created.map(playlistCardHtml).join('')}</div>` : `<div class="playlist-group-empty">${esc(tr('暂无歌单'))}</div>`}
+      </section>
+      <section class="playlist-group">
+        <div class="playlist-group-title">${esc(tr('收藏的歌单'))}<span>${collected.length}</span></div>
+        ${collected.length ? `<div class="playlist-grid">${collected.map(playlistCardHtml).join('')}</div>` : `<div class="playlist-group-empty">${esc(tr('暂无收藏歌单'))}</div>`}
+      </section>`;
+    setupLazyCovers(cards);
   } else {
     cards.className = 'playlist-grid';
-    cards.innerHTML = data.lists.map(p => `<button class="playlist-card" onclick="loadPlaylist(${p.id})">
-      ${p.cover ? `<img class="lazy-cover" alt="" data-cover-src="${esc(p.cover)}" decoding="async">` : '<div class="song-cover"></div>'}
-      <div style="min-width:0"><div class="playlist-name">${esc(p.name)}</div><div class="playlist-sub">${esc(tr('{creator} · {count} 首', { creator: p.creator || '', count: p.count }))}${p.subscribed ? tr(' · 收藏') : ''}</div></div>
-    </button>`).join('');
+    cards.innerHTML = data.lists.map(playlistCardHtml).join('');
     setupLazyCovers(cards);
   }
   // Each platform keeps its own list scroll positions; switching platforms
@@ -2304,10 +2439,11 @@ function renderSettings() {
   set('setNeNaming', s.netease_naming || NAMING_DEFAULT);
   set('setQqDir', s.qq_dir || (state.defaultDirs && state.defaultDirs.qq) || '');
   set('setQqNaming', s.qq_naming || NAMING_DEFAULT);
-  set('setLanguage', state.language || s.language || 'zh');
+  set('setLanguage', normalizeLangPref(s.language));
   set('setCoverflowLyrics', s.coverflow_lyrics || 'auto');
   set('setSpectrumEnabled', s.spectrum_enabled === false ? 'off' : 'on');
   set('setAutoNumber', s.auto_number ? 'on' : 'off');
+  set('setProgressiveCover', s.progressive_cover !== false);
   const dirs = state.defaultDirs || {};
   const neDir = $('setNeDir'), qqDir = $('setQqDir');
   const musicDefault = tr('默认：系统 Music 文件夹');
@@ -2386,7 +2522,8 @@ function collectSettingsFromDom() {
     qq_dir: ($('setQqDir') ? $('setQqDir').value.trim() : (cur.qq_dir || '')),
     netease_naming: ($('setNeNaming') ? $('setNeNaming').value.trim() : '') || cur.netease_naming || NAMING_DEFAULT,
     qq_naming: ($('setQqNaming') ? $('setQqNaming').value.trim() : '') || cur.qq_naming || NAMING_DEFAULT,
-    language: $('setLanguage') ? $('setLanguage').value : (cur.language || state.language || 'zh'),
+    language: normalizeLangPref($('setLanguage') ? $('setLanguage').value : (cur.language || 'auto')),
+    progressive_cover: chk('setProgressiveCover', cur.progressive_cover !== false),
     coverflow_lyrics: $('setCoverflowLyrics') ? $('setCoverflowLyrics').value : (cur.coverflow_lyrics || 'auto'),
     spectrum_enabled: $('setSpectrumEnabled') ? $('setSpectrumEnabled').value !== 'off' : (cur.spectrum_enabled !== false),
     auto_number: $('setAutoNumber') ? $('setAutoNumber').value === 'on' : !!cur.auto_number,
@@ -2724,31 +2861,78 @@ function fitPlayCoverFrame(w, h) {
 async function applyCoverTheme(s) {
   const reqId = ++state.player.coverReqId;
   const pic = s ? (s.pic || '') : '';
-  const coverImg = $('playCover'), fallback = $('playCoverFallback');
-  const showFallback = () => { coverImg.style.display = 'none'; fallback.style.display = 'grid'; };
-  const showCover = () => { coverImg.style.display = 'block'; fallback.style.display = 'none'; };
+  const coverImg = $('playCover'), hiImg = $('playCoverHi'), fallback = $('playCoverFallback');
+  const bgArt = $('playBgArt');
+  const showFallback = () => {
+    if (coverImg) coverImg.style.display = 'none';
+    if (hiImg) hiImg.style.display = 'none';
+    if (fallback) fallback.style.display = 'grid';
+  };
+  const showCover = () => {
+    if (coverImg) coverImg.style.display = 'block';
+    if (fallback) fallback.style.display = 'none';
+  };
+  const resetHi = () => {
+    if (!hiImg) return;
+    hiImg.onload = null; hiImg.onerror = null;
+    hiImg.classList.remove('is-visible');
+    hiImg.removeAttribute('src');
+    hiImg.style.display = 'none';
+  };
   if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
-  coverImg.onload = null; coverImg.onerror = null;
+  if (coverImg) { coverImg.onload = null; coverImg.onerror = null; }
+  resetHi();
   playCoverNatural = { w: 0, h: 0 };
   fitPlayCoverFrame(0, 0);
-  const bgArt = $('playBgArt');
   if (!pic) {
     showFallback();
-    coverImg.removeAttribute('src');
+    if (coverImg) coverImg.removeAttribute('src');
     if (bgArt) bgArt.style.backgroundImage = '';
     document.documentElement.style.setProperty('--theme-rgb', DEFAULT_THEME);
     return;
   }
-  // Keep the clean monochrome placeholder visible until the cover actually loads;
-  // never leave an empty/broken <img> showing a white border.
   showFallback();
-  coverImg.removeAttribute('src');
+  if (coverImg) coverImg.removeAttribute('src');
   if (bgArt) bgArt.style.backgroundImage = '';
   document.documentElement.style.setProperty('--theme-rgb', state.coverColorCache.get(pic) || DEFAULT_THEME);
   const isCurrent = () => reqId === state.player.coverReqId;
-  let failures = 0;
-  let done = false;
-  let seq = 0;
+  const progressive = !(state.settings && state.settings.progressive_cover === false);
+  let failures = 0, done = false, runSeq = 0, imgSeq = 0;
+
+  const loadInto = (img, src) => new Promise((resolve) => {
+    if (!img || !src || !isCurrent()) { resolve(false); return; }
+    const seq = ++imgSeq;
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      img.onload = null; img.onerror = null;
+      resolve(!!ok && seq === imgSeq && isCurrent());
+    };
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = src;
+    if (img.complete && img.naturalWidth > 0) finish(true);
+  });
+
+  const applyMeta = (img, dataUrl) => {
+    if (!isCurrent()) return;
+    showCover();
+    if (img && img.naturalWidth && img.naturalHeight) {
+      playCoverNatural = { w: img.naturalWidth, h: img.naturalHeight };
+      fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
+    }
+    const bgSrc = dataUrl || (img && (img.currentSrc || img.src)) || '';
+    if (bgArt && bgSrc) bgArt.style.backgroundImage = `url(${JSON.stringify(bgSrc)})`;
+    if (dataUrl) {
+      extractThemeFromDataUrl(dataUrl).then((theme) => {
+        if (!isCurrent()) return;
+        cacheSet(state.coverColorCache, pic, theme, 300);
+        document.documentElement.style.setProperty('--theme-rgb', theme || DEFAULT_THEME);
+      }).catch(() => {});
+    }
+  };
+
   const scheduleRetry = () => {
     if (!isCurrent() || done) return;
     if (failures >= COVER_RETRY_DELAYS.length) return;
@@ -2757,72 +2941,109 @@ async function applyCoverTheme(s) {
     if (playCoverRetryTimer) clearTimeout(playCoverRetryTimer);
     playCoverRetryTimer = setTimeout(() => {
       playCoverRetryTimer = null;
-      if (isCurrent()) tryLoad();
+      if (isCurrent()) run();
     }, delay);
   };
-  const tryLoad = async () => {
-    if (!isCurrent() || done) return;
-    const mySeq = ++seq;
-    // Prefer a high-resolution cover (800px) via the Rust proxy + cache for a
-    // crisp large cover and color extraction; step down to the base URL if the
-    // higher-resolution source is unavailable, then try direct loading.
+
+  const runDirect = async (seq) => {
     const hiPic = hiresCoverUrl(pic, 800);
     let usedUrl = hiPic || pic;
     let dataUrl = '';
     if (hiPic) {
       dataUrl = state.coverDataCache.get(hiPic) || '';
-      if (!dataUrl && hiPic !== pic) {
-        dataUrl = await fetchCoverData(hiPic);
-        if (!isCurrent() || done || mySeq !== seq) return;
-      }
+      if (!dataUrl && hiPic !== pic) dataUrl = await fetchCoverData(hiPic);
+      if (!isCurrent() || seq !== runSeq) return false;
     }
     if (!dataUrl) {
       usedUrl = pic;
       dataUrl = state.coverDataCache.get(pic) || '';
-      if (!dataUrl) {
-        dataUrl = await fetchCoverData(pic);
-        if (!isCurrent() || done || mySeq !== seq) return;
-      }
+      if (!dataUrl) dataUrl = await fetchCoverData(pic);
+      if (!isCurrent() || seq !== runSeq) return false;
     }
     const finalSrc = dataUrl || usedUrl || pic;
-    let settled = false;
-    const onOk = async () => {
-      if (settled || !isCurrent() || mySeq !== seq) return;
-      settled = true;
-      done = true;
-      if (playCoverRetryTimer) { clearTimeout(playCoverRetryTimer); playCoverRetryTimer = null; }
-      coverImg.onload = null; coverImg.onerror = null;
-      showCover();
-      if (bgArt) bgArt.style.backgroundImage = `url(${JSON.stringify(finalSrc)})`;
-      playCoverNatural = { w: coverImg.naturalWidth || 0, h: coverImg.naturalHeight || 0 };
-      fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
-      let theme = state.coverColorCache.get(pic);
-      if (!theme && dataUrl) {
-        theme = await extractThemeFromDataUrl(dataUrl);
-        if (!isCurrent()) return;
-        cacheSet(state.coverColorCache, pic, theme, 300);
-      }
-      if (!isCurrent()) return;
-      document.documentElement.style.setProperty('--theme-rgb', theme || DEFAULT_THEME);
-    };
-    const onErr = () => {
-      if (settled || !isCurrent() || mySeq !== seq) return;
-      settled = true;
-      coverImg.onload = null; coverImg.onerror = null;
+    const ok = await loadInto(coverImg, finalSrc);
+    if (!ok) {
       if (dataUrl) { try { state.coverDataCache.delete(usedUrl); } catch (_) {} }
-      showFallback();
-      coverImg.removeAttribute('src');
-      if (bgArt) bgArt.style.backgroundImage = '';
-      playCoverNatural = { w: 0, h: 0 };
-      fitPlayCoverFrame(0, 0);
-      if (isCurrent() && !done) scheduleRetry();
-    };
-    coverImg.onload = onOk;
-    coverImg.onerror = onErr;
-    coverImg.src = finalSrc;
-    if (coverImg.complete && coverImg.naturalWidth > 0) onOk();
+      return false;
+    }
+    if (!isCurrent() || seq !== runSeq) return false;
+    applyMeta(coverImg, dataUrl);
+    return true;
   };
-  tryLoad();
+
+  const runProgressive = async (seq) => {
+    // 1) Low-resolution cover first so an image is visible right away.
+    let lowOk = await loadInto(coverImg, pic);
+    if (!isCurrent() || seq !== runSeq) return false;
+    if (!lowOk) {
+      let lowData = state.coverDataCache.get(pic) || '';
+      if (!lowData) lowData = await fetchCoverData(pic);
+      if (!isCurrent() || seq !== runSeq) return false;
+      if (lowData) lowOk = await loadInto(coverImg, lowData);
+      if (!isCurrent() || seq !== runSeq) return false;
+    }
+    if (lowOk) applyMeta(coverImg, '');
+    // 2) High-resolution cover loads in the background and fades in over it.
+    const hiPic = hiresCoverUrl(pic, 800) || pic;
+    let hiSrc = '';
+    if (hiPic) {
+      hiSrc = state.coverDataCache.get(hiPic) || '';
+      if (!hiSrc) hiSrc = await fetchCoverData(hiPic);
+      if (!isCurrent() || seq !== runSeq) return false;
+    }
+    if (!hiSrc && hiPic !== pic) {
+      hiSrc = state.coverDataCache.get(pic) || '';
+      if (!hiSrc) hiSrc = await fetchCoverData(pic);
+      if (!isCurrent() || seq !== runSeq) return false;
+    }
+    if (hiSrc && hiImg) {
+      const pre = new Image();
+      const ready = await new Promise((resolve) => {
+        let settled = false;
+        const donePre = (ok) => { if (settled) return; settled = true; resolve(!!ok); };
+        pre.onload = () => donePre(true);
+        pre.onerror = () => donePre(false);
+        pre.src = hiSrc;
+        if (pre.complete && pre.naturalWidth > 0) donePre(true);
+      });
+      if (!isCurrent() || seq !== runSeq) return false;
+      if (ready) {
+        hiImg.style.display = 'block';
+        const okHi = await loadInto(hiImg, hiSrc);
+        if (!isCurrent() || seq !== runSeq) return false;
+        if (okHi) {
+          if (!lowOk) showCover();
+          hiImg.classList.add('is-visible');
+          applyMeta(hiImg, hiSrc);
+          return true;
+        }
+      }
+    }
+    return lowOk;
+  };
+
+  const run = async () => {
+    if (done || !isCurrent()) return;
+    const seq = ++runSeq;
+    const ok = progressive ? await runProgressive(seq) : await runDirect(seq);
+    if (!isCurrent() || seq !== runSeq) return;
+    if (ok) { done = true; return; }
+    showFallback();
+    if (coverImg) coverImg.removeAttribute('src');
+    resetHi();
+    playCoverNatural = { w: 0, h: 0 };
+    fitPlayCoverFrame(0, 0);
+    scheduleRetry();
+  };
+  run();
+}
+
+function refreshCoverLoadingForSetting() {
+  if (state.player.current) applyCoverTheme(state.player.current);
+  if (state.coverFlow && state.coverFlow.open) {
+    clearCoverFlowTrack();
+    layoutCoverFlow();
+  }
 }
 
 // ---------- Cover Flow ----------
@@ -3030,9 +3251,12 @@ async function loadCoverFlowArt(item, idx) {
   delete item.dataset.cfNatW;
   delete item.dataset.cfNatH;
   fitCoverFlowFrame(item, 0, 0);
-  item.classList.remove('cf-img-ready');
-  const img = item.querySelector('.cf-img');
+  item.classList.remove('cf-img-ready', 'cf-img-hi-ready');
+  const img = item.querySelector('.cf-img:not(.cf-img-hi)');
+  const hiImg = item.querySelector('.cf-img-hi');
+  if (hiImg) { hiImg.onload = null; hiImg.onerror = null; hiImg.removeAttribute('src'); }
   const cachedColor = pic ? state.coverColorCache.get(pic) : '';
+  const currentToken = () => state.coverFlow && state.coverFlow.open && item.isConnected && item.dataset.cfLoadedPic === token;
   const applyTheme = (theme) => {
     if (!theme || item.dataset.cfLoadedPic !== token) return;
     item.style.setProperty('--cf-rgb', theme);
@@ -3042,44 +3266,93 @@ async function loadCoverFlowArt(item, idx) {
   if ((cf.displayIndex ?? cf.index) === idx) applyCoverFlowGlow(cachedColor || DEFAULT_THEME);
   if (!pic || !img) return;
   if (cachedColor) applyTheme(cachedColor);
+  const progressive = !(state.settings && state.settings.progressive_cover === false);
+  const setNat = (sourceImg) => {
+    if (!sourceImg || !sourceImg.naturalWidth || !sourceImg.naturalHeight) return;
+    item.dataset.cfNatW = String(sourceImg.naturalWidth);
+    item.dataset.cfNatH = String(sourceImg.naturalHeight);
+    fitCoverFlowFrame(item, sourceImg.naturalWidth, sourceImg.naturalHeight);
+  };
+  const loadImg = (target, src) => new Promise((resolve) => {
+    if (!target || !src || !currentToken()) { resolve(false); return; }
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      target.onload = null; target.onerror = null;
+      resolve(!!ok && currentToken());
+    };
+    target.onload = () => finish(true);
+    target.onerror = () => finish(false);
+    target.src = src;
+    if (target.complete && target.naturalWidth > 0) finish(true);
+  });
+  const extractColor = (dataUrl) => {
+    if (!dataUrl || cachedColor) return;
+    extractThemeFromDataUrl(dataUrl).then((theme) => {
+      cacheSet(state.coverColorCache, pic, theme, 300);
+      applyTheme(theme);
+    }).catch(() => {});
+  };
+  if (progressive) {
+    // Low-resolution cover first so every cover displays an image quickly.
+    const lowSrc = state.coverDataCache.get(pic) || pic;
+    let lowOk = await loadImg(img, lowSrc);
+    if (!lowOk && currentToken()) {
+      const lowData = state.coverDataCache.get(pic) || await fetchCoverData(pic);
+      if (currentToken() && lowData) lowOk = await loadImg(img, lowData);
+    }
+    if (!currentToken()) return;
+    if (lowOk) {
+      item.classList.add('cf-img-ready');
+      setNat(img);
+    }
+    extractColor(state.coverDataCache.get(pic) || '');
+    // High-resolution cover fades in on top once it is available.
+    const hiPic = hiresCoverUrl(pic, 1200);
+    let hiSrc = '';
+    if (hiPic) {
+      hiSrc = state.coverDataCache.get(hiPic) || await fetchCoverData(hiPic);
+      if (!currentToken()) return;
+    }
+    if (!hiSrc && hiPic && hiPic !== pic) {
+      hiSrc = state.coverDataCache.get(pic) || await fetchCoverData(pic);
+      if (!currentToken()) return;
+    }
+    if (hiSrc && hiImg) {
+      const hiOk = await loadImg(hiImg, hiSrc);
+      if (!currentToken()) return;
+      if (hiOk) {
+        if (!lowOk) img.classList.remove('cf-img-ready');
+        item.classList.add('cf-img-ready', 'cf-img-hi-ready');
+        setNat(hiImg);
+        extractColor(hiSrc);
+      }
+    }
+    return;
+  }
+  // Progressive loading disabled: load the high-resolution cover directly.
   const hiPic = hiresCoverUrl(pic, 1200);
   let dataUrl = '';
   if (hiPic) {
     dataUrl = state.coverDataCache.get(hiPic) || '';
     if (!dataUrl && hiPic !== pic) dataUrl = await fetchCoverData(hiPic);
-    if (!state.coverFlow.open || !item.isConnected) return;
-    if (item.dataset.cfLoadedPic !== token) return;
+    if (!currentToken()) return;
   }
   if (!dataUrl) {
     dataUrl = state.coverDataCache.get(pic) || '';
     if (!dataUrl) dataUrl = await fetchCoverData(pic);
-    if (!state.coverFlow.open || !item.isConnected) return;
-    if (item.dataset.cfLoadedPic !== token) return;
+    if (!currentToken()) return;
   }
-  const onArtLoaded = () => {
-    if (item.dataset.cfLoadedPic !== token) return;
+  const targetSrc = dataUrl || hiPic || pic;
+  const ok = await loadImg(img, targetSrc);
+  if (!currentToken()) return;
+  if (ok) {
     item.classList.add('cf-img-ready');
-    if (img.naturalWidth && img.naturalHeight) {
-      item.dataset.cfNatW = String(img.naturalWidth);
-      item.dataset.cfNatH = String(img.naturalHeight);
-      fitCoverFlowFrame(item, img.naturalWidth, img.naturalHeight);
-    }
-  };
-  img.onload = onArtLoaded;
-  img.onerror = () => {
-    if (item.dataset.cfLoadedPic === token) item.classList.remove('cf-img-ready');
-  };
-  // Use the Rust cover proxy when available (reliable + color extraction);
-  // fall back to the direct URL for pure display when the proxy fails.
-  img.src = dataUrl || hiPic || pic;
-  if (img.complete && img.naturalWidth > 0) onArtLoaded();
-  const colorSource = dataUrl || (/^(data:|blob:)/i.test(pic) ? pic : '');
-  if (colorSource && !cachedColor) {
-    extractThemeFromDataUrl(colorSource).then((theme) => {
-      cacheSet(state.coverColorCache, pic, theme, 300);
-      applyTheme(theme);
-    }).catch(() => {});
+    setNat(img);
   }
+  const colorSource = dataUrl || (/^(data:|blob:)/i.test(pic) ? pic : '');
+  extractColor(colorSource);
 }
 
 function createCoverFlowItem(idx) {
@@ -3097,6 +3370,7 @@ function createCoverFlowItem(idx) {
       <span class="cf-halo" aria-hidden="true"></span>
       <span class="cf-art">
         <img class="cf-img" alt="" decoding="async" referrerpolicy="no-referrer">
+        <img class="cf-img cf-img-hi" alt="" decoding="async" referrerpolicy="no-referrer">
         <span class="cf-fallback" aria-hidden="true"><morph-icon data-icon="music-2" data-size="46" data-stroke="1.4"></morph-icon></span>
         <span class="cf-shade" aria-hidden="true"></span>
         <span class="cf-now" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -3116,8 +3390,7 @@ function clearCoverFlowTrack() {
   const track = $('coverFlowTrack');
   if (!track) return;
   for (const el of track.children) {
-    const img = el.querySelector('img');
-    if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
+    el.querySelectorAll('img').forEach(img => { img.onload = null; img.onerror = null; img.removeAttribute('src'); });
   }
   track.innerHTML = '';
 }
@@ -3138,8 +3411,7 @@ function positionCoverFlowItems(center, geom) {
   for (const el of Array.from(track.children)) {
     const idx = Number(el.dataset.cfIndex);
     if (idx < lo || idx > hi) {
-      const img = el.querySelector('img');
-      if (img) { img.onload = null; img.onerror = null; img.removeAttribute('src'); }
+      el.querySelectorAll('img').forEach(img => { img.onload = null; img.onerror = null; img.removeAttribute('src'); });
       el.remove();
     }
   }
@@ -3201,12 +3473,23 @@ function layoutCoverFlow() {
   if (!cf || !cf.open) return;
   const stage = $('coverFlowStage'), track = $('coverFlowTrack');
   if (!stage || !track) return;
+  const flow = $('coverFlow');
+  const topbar = document.querySelector('.cover-flow-top');
+  const footer = document.querySelector('.cover-flow-footer');
   const w = stage.clientWidth || window.innerWidth;
-  const h = stage.clientHeight || window.innerHeight * 0.6;
-  const vh = window.innerHeight || h;
-  // Scale the selected cover to fill large windows while keeping room for the
-  // lower-half song info block (which is centered at 50% of the screen).
-  const size = Math.round(Math.max(148, Math.min(620, w * 0.30, h * 0.60, vh * 0.56)));
+  const vh = (flow && flow.clientHeight) || window.innerHeight || 600;
+  const topH = topbar ? topbar.offsetHeight : 0;
+  const stageH = stage.clientHeight || Math.max(120, vh - topH);
+  const stageTop = stage.offsetTop || topH;
+  const trackTop = stageTop + stageH * 0.35;
+  // Reserve room below the cover for the title / artist / lyric block so the
+  // song title can never overlap the album cover at any window size.
+  const footerMin = vh < 600 ? 104 : (vh < 760 ? 122 : 142);
+  const gap = 12;
+  const maxByFooter = 2 * (vh - footerMin - gap - trackTop);
+  const maxByTop = 2 * (trackTop - topH - 6);
+  const hardMax = Math.min(620, w * 0.30, stageH * 0.60, vh * 0.56, maxByFooter, maxByTop);
+  const size = Math.round(Math.max(112, Math.min(620, hardMax)));
   cf.size = size;
   track.style.setProperty('--cf-size', size + 'px');
   const step = size * 0.64;
@@ -3222,11 +3505,17 @@ function layoutCoverFlow() {
   cf.geom = { size, step, spread, range };
   cf.displayIndex = cf.index;
   positionCoverFlowItems(cf.index, cf.geom);
-  const navTop = stage.offsetTop + stage.clientHeight * 0.35;
+  const coverBottom = trackTop + size / 2;
+  if (footer) {
+    const maxTop = Math.max(0, vh - footerMin);
+    const wantTop = Math.max(vh * 0.5, coverBottom + gap);
+    const top = Math.max(0, Math.min(wantTop, maxTop));
+    footer.style.top = Math.round(top) + 'px';
+  }
+  const navTop = stageTop + stageH * 0.35;
   const prevBtn = $('coverFlowPrev'), nextBtn = $('coverFlowNext');
   if (prevBtn) prevBtn.style.top = navTop + 'px';
   if (nextBtn) nextBtn.style.top = navTop + 'px';
-  const flow = $('coverFlow');
   if (flow) flow.classList.toggle('cf-paused', !audioEl().src || audioEl().paused);
   updateCoverFlowMeta(cf.index);
   syncCoverFlowLyric();
@@ -4618,9 +4907,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   // any dynamic view is rendered.
   try { state.defaultDirs = await invoke('get_default_dirs'); } catch (_) { state.defaultDirs = null; }
   try { state.settings = await invoke('get_settings'); } catch (_) { state.settings = null; }
-  state.language = (state.settings && state.settings.language === 'en') ? 'en' : 'zh';
+  const langPref = normalizeLangPref(state.settings && state.settings.language);
+  state.language = await resolveEffectiveLanguage(langPref);
   I18N.setLang(state.language);
-  document.documentElement.lang = state.language === 'en' ? 'en' : 'zh-CN';
+  document.documentElement.lang = documentLangCode(state.language);
   applyThemeSetting();
   applyStaticI18n();
   try {
@@ -4639,6 +4929,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     $('viewSub').textContent = s0;
   }
   initMorphIcons(document);
+  initInfoTooltipSystem();
   applyLyricZoom(loadLyricZoom());
   state.player.mode = loadPlayOrder();
   updatePlayOrderUI(false);
@@ -4675,11 +4966,15 @@ window.addEventListener('DOMContentLoaded', async () => {
   // on a touch tap (and keep them hidden until hover with a mouse).
   document.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, { capture: true, passive: true });
   // Settings auto-save (no explicit save button anymore).
-  ['setNeQuality', 'setQqQuality', 'setChannels', 'setMetadataWrite', 'setHqCover', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setTheme', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber'].forEach(id => {
+  ['setNeQuality', 'setQqQuality', 'setChannels', 'setMetadataWrite', 'setHqCover', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setTheme', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber', 'setProgressiveCover'].forEach(id => {
     const el = $(id);
     if (!el) return;
     el.addEventListener('change', () => {
       if (id === 'setMetadataWrite') syncSettingsDependencies();
+      if (id === 'setProgressiveCover') {
+        autoSaveSettings(true).then(() => refreshCoverLoadingForSetting());
+        return;
+      }
       autoSaveSettings(true);
     });
   });
