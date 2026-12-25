@@ -667,6 +667,168 @@ pub fn verify_standard_output(ffmpeg: &Path, path: &Path, expected_ext: &str) ->
     Ok(info)
 }
 
+// ==================== Convert & Repair transcoding ====================
+
+#[derive(Debug, Clone)]
+pub struct ConvertSpec {
+    /// "auto" | "mp3" | "flac" | "m4a" | "ogg" | "wav"
+    pub format: String,
+    /// None = keep source sample rate.
+    pub sample_rate: Option<u32>,
+    /// None = keep/derive from source bitrate (lossy targets only).
+    pub bitrate_kbps: Option<u32>,
+    pub channels: ChannelLimit,
+}
+
+/// Resolve the concrete output format. "auto" picks a compatible target that
+/// never exceeds the source quality (lossless -> FLAC, otherwise MP3 when the
+/// source fits MPEG-1 Layer III, else FLAC).
+pub fn resolve_convert_format(format: &str, info: &AudioInfo) -> Result<&'static str, String> {
+    match format {
+        "mp3" => Ok("mp3"),
+        "flac" => Ok("flac"),
+        "m4a" => Ok("m4a"),
+        "ogg" => Ok("ogg"),
+        "wav" => Ok("wav"),
+        "auto" | "" => {
+            if info.is_lossless_codec() {
+                Ok("flac")
+            } else if info.codec == "mp3" && matches!(info.channels, 1 | 2) {
+                Ok("mp3")
+            } else if info.can_use_mp3_target(ChannelLimit::Original) && matches!(info.channels, 1 | 2) {
+                Ok("mp3")
+            } else {
+                Ok("flac")
+            }
+        }
+        other => Err(format!("不支持的输出格式：{other}")),
+    }
+}
+
+/// Convert `src` into the requested format/parameters and verify the result.
+/// Explicit lossless output is rejected for lossy sources; sample rate and
+/// bitrate may never exceed the source.
+pub fn convert_audio(ffmpeg: &Path, src: &Path, dst: &Path, info: &AudioInfo, spec: &ConvertSpec) -> Result<AudioInfo, String> {
+    let explicit_format = !matches!(spec.format.as_str(), "auto" | "");
+    let format = resolve_convert_format(&spec.format, info)?;
+    if explicit_format && matches!(format, "flac" | "wav") && !info.is_lossless_codec() {
+        return Err("不能将低于无损质量的音频转为无损格式".into());
+    }
+    if let Some(sr) = spec.sample_rate {
+        if sr == 0 { return Err("采样率无效".into()); }
+        if info.sample_rate > 0 && sr > info.sample_rate {
+            return Err(format!("采样率不能高于源音频（源 {} Hz）", info.sample_rate));
+        }
+        if format == "mp3" && !matches!(sr, 32_000 | 44_100 | 48_000) {
+            return Err("MP3 仅支持 32000 / 44100 / 48000 Hz 采样率".into());
+        }
+    }
+    let target_sr = match format {
+        "mp3" => spec.sample_rate.unwrap_or_else(|| mp3_target_sample_rate(info.sample_rate)),
+        _ => spec.sample_rate.unwrap_or(info.sample_rate),
+    };
+    if let Some(br) = spec.bitrate_kbps {
+        if br < 32 || br > 320 { return Err("码率需在 32–320 kbps 之间".into()); }
+        if matches!(format, "mp3" | "m4a" | "ogg") {
+            if info.bit_rate > 0 && (br as u64) * 1000 > info.bit_rate {
+                return Err(format!("码率不能高于源音频（源约 {} kbps）", (info.bit_rate + 500) / 1000));
+            }
+            if format == "mp3" && !MP3_BITRATES_KBPS.contains(&(br as u64)) {
+                return Err("MP3 码率需为标准 CBR 档位".into());
+            }
+        }
+    }
+    let eff_ch = info.effective_channels(spec.channels);
+    let target_ch = match format {
+        "mp3" | "m4a" => eff_ch.clamp(1, 2),
+        "flac" | "ogg" | "wav" => match eff_ch { 0 => info.channels.max(1), n => n },
+        _ => 2,
+    };
+    let bitrate = spec.bitrate_kbps.unwrap_or_else(|| {
+        if info.bit_rate > 0 && !info.is_lossless_codec() {
+            mp3_bitrate_kbps_from_rate(info.bit_rate).clamp(64, 320)
+        } else {
+            320
+        }
+    });
+
+    let mut args: Vec<OsString> = Vec::new();
+    for a in ["-y", "-hide_banner", "-nostdin", "-loglevel", "error", "-i"] {
+        args.push(a.into());
+    }
+    args.push(src.as_os_str().to_os_string());
+    for a in ["-vn", "-sn", "-dn", "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1"] {
+        args.push(a.into());
+    }
+    if target_sr > 0 {
+        args.push("-ar".into()); args.push(target_sr.to_string().into());
+    }
+    if target_ch > 0 {
+        args.push("-ac".into()); args.push(target_ch.to_string().into());
+    }
+    match format {
+        "mp3" => {
+            for a in ["-c:a", "libmp3lame", "-b:a", &format!("{bitrate}k"), "-id3v2_version", "3", "-write_xing", "1", "-write_id3v1", "0", "-f", "mp3"] {
+                args.push(a.into());
+            }
+        }
+        "flac" => {
+            let bits = flac_target_bits(info);
+            if bits <= 16 {
+                for a in ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s16", "-f", "flac"] { args.push(a.into()); }
+            } else {
+                for a in ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-f", "flac"] { args.push(a.into()); }
+            }
+        }
+        "m4a" => {
+            for a in ["-c:a", "aac", "-b:a", &format!("{bitrate}k"), "-movflags", "+faststart", "-f", "ipod"] {
+                args.push(a.into());
+            }
+        }
+        "ogg" => {
+            for a in ["-c:a", "libvorbis", "-b:a", &format!("{bitrate}k"), "-f", "ogg"] {
+                args.push(a.into());
+            }
+        }
+        "wav" => {
+            let codec = if info.bits_per_sample > 16 { "pcm_s24le" } else { "pcm_s16le" };
+            for a in ["-c:a", codec, "-f", "wav"] { args.push(a.into()); }
+        }
+        _ => return Err("不支持的输出格式".into()),
+    }
+    args.push(dst.as_os_str().to_os_string());
+    let out = run_ffmpeg(ffmpeg, &args)?;
+    if !out.status.success() {
+        return Err(format!("转码失败: {}", last_error_line(&out.stderr)));
+    }
+    if std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err("转码失败：未生成有效的输出文件".into());
+    }
+    let out_info = probe(ffmpeg, dst)?;
+    if out_info.duration_secs <= 0.0 {
+        return Err("输出校验失败：音频时长无效".into());
+    }
+    if target_sr > 0 && out_info.sample_rate != target_sr {
+        return Err(format!("输出校验失败：采样率不符（期望 {} Hz，实际 {} Hz）", target_sr, out_info.sample_rate));
+    }
+    if target_ch > 0 && out_info.channels != target_ch {
+        return Err(format!("输出校验失败：声道数不符（期望 {}，实际 {}）", target_ch, out_info.channels));
+    }
+    let ok = match format {
+        "mp3" => out_info.codec == "mp3" && out_info.container == "mp3" && mp3_is_mpeg1_layer3(dst),
+        "flac" => out_info.codec == "flac" && out_info.container == "flac",
+        "m4a" => out_info.codec == "aac" && out_info.container.contains("mp4"),
+        "ogg" => out_info.codec == "vorbis" && out_info.container == "ogg",
+        "wav" => out_info.container.contains("wav") && out_info.codec.starts_with("pcm_"),
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("输出校验失败：格式与请求不符（{} / {}）", out_info.container, out_info.codec));
+    }
+    decode_check(ffmpeg, dst)?;
+    Ok(out_info)
+}
+
 /// Human readable label for a converted compatibility-mode output.
 pub fn standard_label(info: &AudioInfo) -> String {
     match info.codec.as_str() {
@@ -941,7 +1103,7 @@ mod tests {
             year: Some(2026), track: Some(1), disc: Some(1),
         };
         crate::tagger::write_tags(&ogg51, &meta_ogg, None, None, true).unwrap();
-        crate::tagger::verify_tags(&ogg51, "MultiOgg", false, false, crate::tagger::COVER_MAX_SIDE).unwrap();
+        crate::tagger::verify_tags(&ogg51, "MultiOgg", false, false, crate::tagger::COVER_MAX_SIDE, None).unwrap();
         let flac51 = dir.join("multi51.flac");
         transcode_standard(&ffmpeg, &ogg51, &flac51, &m_info, ChannelLimit::Original).unwrap();
         let fi51 = verify_standard_output(&ffmpeg, &flac51, "flac").unwrap();
@@ -952,7 +1114,7 @@ mod tests {
             year: Some(2026), track: Some(1), disc: Some(1),
         };
         crate::tagger::write_tags(&flac51, &meta, None, None, true).unwrap();
-        crate::tagger::verify_tags(&flac51, "Multi", false, false, crate::tagger::COVER_MAX_SIDE).unwrap();
+        crate::tagger::verify_tags(&flac51, "Multi", false, false, crate::tagger::COVER_MAX_SIDE, None).unwrap();
 
         // 5.1 Dolby (E-AC-3 in MP4, 448 kbps) → FLAC 5.1 / 48 kHz / 24-bit.
         let dolby = make_tone(&ffmpeg, &dir, "dolby.mp4", &["-c:a", "eac3", "-ac", "6", "-ar", "48000", "-b:a", "448k"]);

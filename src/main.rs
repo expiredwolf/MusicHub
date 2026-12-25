@@ -1078,11 +1078,11 @@ fn same_dir(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-fn format_song_name(template: &str, title: &str, artist: &str) -> String {
+fn format_song_name(template: &str, title: &str, artist: &str, album: &str) -> String {
     let t = if template.trim().is_empty() { "{title} - {artist}" } else { template.trim() };
     let s = t
-        .replace("{title}", title).replace("{artist}", artist)
-        .replace("%title%", title).replace("%artist%", artist);
+        .replace("{title}", title).replace("{artist}", artist).replace("{album}", album)
+        .replace("%title%", title).replace("%artist%", artist).replace("%album%", album);
     let s = s.trim().trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() { format!("{title} - {artist}") } else { s }
 }
@@ -1320,6 +1320,19 @@ struct Settings {
     coverflow_lyrics: String,
     spectrum_enabled: bool,
     auto_number: bool,
+    /// Delete the downloaded audio file when its download record is removed.
+    delete_file_on_record_remove: bool,
+    /// Defaults for the Convert & Repair page (also editable in Settings).
+    convert_format: String,
+    convert_sample_rate: String,
+    convert_bitrate: String,
+    convert_channels: String,
+    convert_keep_metadata: bool,
+    convert_keep_cover: bool,
+    convert_keep_lyrics: bool,
+    convert_output_dir: String,
+    repair_upgrade_audio: bool,
+    repair_quality: String,
 }
 
 fn default_naming() -> String { "{title} - {artist}".into() }
@@ -1351,6 +1364,17 @@ impl Default for Settings {
             coverflow_lyrics: "auto".into(),
             spectrum_enabled: true,
             auto_number: false,
+            delete_file_on_record_remove: true,
+            convert_format: "mp3".into(),
+            convert_sample_rate: "source".into(),
+            convert_bitrate: "source".into(),
+            convert_channels: "original".into(),
+            convert_keep_metadata: true,
+            convert_keep_cover: true,
+            convert_keep_lyrics: true,
+            convert_output_dir: String::new(),
+            repair_upgrade_audio: false,
+            repair_quality: "default".into(),
         }
     }
 }
@@ -1370,10 +1394,15 @@ fn validate_settings(s: &mut Settings) -> bool {
     if !matches!(s.channels.as_str(), "original" | "stereo" | "mono") { s.channels = "original".into(); changed = true; }
     if !matches!(s.lyrics_translation.as_str(), "classic" | "standard" | "none") { s.lyrics_translation = "none".into(); changed = true; }
     if !matches!(s.theme.as_str(), "system" | "dark" | "light") { s.theme = "system".into(); changed = true; }
-    if !matches!(s.device_preset.as_str(), "default" | "mp3" | "pen") { s.device_preset = "default".into(); changed = true; }
+    if !matches!(s.device_preset.as_str(), "default" | "mp3" | "pen" | "bbk") { s.device_preset = "default".into(); changed = true; }
     if !matches!(s.cover_limit, 0 | 300 | 500) { s.cover_limit = tagger::COVER_MAX_SIDE; changed = true; }
     if !matches!(s.coverflow_lyrics.as_str(), "auto" | "on" | "off") { s.coverflow_lyrics = "auto".into(); changed = true; }
     if !matches!(s.language.as_str(), "auto" | "zh" | "zh-Hant" | "en") { s.language = "auto".into(); changed = true; }
+    if !matches!(s.convert_format.as_str(), "mp3" | "flac" | "m4a" | "ogg" | "wav") { s.convert_format = "mp3".into(); changed = true; }
+    if !matches!(s.convert_sample_rate.as_str(), "source" | "32000" | "44100" | "48000" | "96000" | "192000") { s.convert_sample_rate = "source".into(); changed = true; }
+    if !matches!(s.convert_bitrate.as_str(), "source" | "128" | "160" | "192" | "256" | "320") { s.convert_bitrate = "source".into(); changed = true; }
+    if !matches!(s.convert_channels.as_str(), "original" | "stereo" | "mono") { s.convert_channels = "original".into(); changed = true; }
+    if !NE_QUALITY_VALUES.contains(&s.repair_quality.as_str()) { s.repair_quality = "default".into(); changed = true; }
     if s.quality_rev < 2 { s.quality_rev = 2; changed = true; }
     if s.language_rev < 2 { s.language_rev = 2; changed = true; }
     changed
@@ -1437,6 +1466,17 @@ fn load_settings() -> Settings {
                 if !o.contains_key("device_preset") { o.insert("device_preset".into(), json!("default")); changed = true; }
                 if !o.contains_key("theme") { o.insert("theme".into(), json!("system")); changed = true; }
                 if !o.contains_key("progressive_cover") { o.insert("progressive_cover".into(), json!(true)); changed = true; }
+                if !o.contains_key("delete_file_on_record_remove") { o.insert("delete_file_on_record_remove".into(), json!(true)); changed = true; }
+                if !o.contains_key("convert_format") { o.insert("convert_format".into(), json!("mp3")); changed = true; }
+                if !o.contains_key("convert_sample_rate") { o.insert("convert_sample_rate".into(), json!("source")); changed = true; }
+                if !o.contains_key("convert_bitrate") { o.insert("convert_bitrate".into(), json!("source")); changed = true; }
+                if !o.contains_key("convert_channels") { o.insert("convert_channels".into(), json!("original")); changed = true; }
+                if !o.contains_key("convert_keep_metadata") { o.insert("convert_keep_metadata".into(), json!(true)); changed = true; }
+                if !o.contains_key("convert_keep_cover") { o.insert("convert_keep_cover".into(), json!(true)); changed = true; }
+                if !o.contains_key("convert_keep_lyrics") { o.insert("convert_keep_lyrics".into(), json!(true)); changed = true; }
+                if !o.contains_key("convert_output_dir") { o.insert("convert_output_dir".into(), json!("")); changed = true; }
+                if !o.contains_key("repair_upgrade_audio") { o.insert("repair_upgrade_audio".into(), json!(false)); changed = true; }
+                if !o.contains_key("repair_quality") { o.insert("repair_quality".into(), json!("default")); changed = true; }
                 // One-time migration: existing saved language choices switch to
                 // automatic Windows display-language adaptation.
                 let lang_rev = o.get("language_rev").and_then(|x| x.as_u64()).unwrap_or(1);
@@ -1485,6 +1525,55 @@ fn settings_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MusicHub")
         .join("settings.json")
+}
+
+#[tauri::command]
+async fn github_profile(state: State<'_, AppState>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let resp = state.client
+        .get("https://api.github.com/users/expiredwolf")
+        .header("User-Agent", "MusicHub")
+        .header("Accept", "application/vnd.github+json")
+        .send().await.map_err(|e| format!("GitHub 用户信息请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub 用户信息请求失败: HTTP {}", resp.status()));
+    }
+    let data: Value = resp.json().await.map_err(|e| format!("GitHub 用户信息解析失败: {e}"))?;
+    let login = data["login"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("expiredwolf").to_string();
+    let name = data["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(&login).to_string();
+    let avatar_url = data["avatar_url"].as_str().unwrap_or("").to_string();
+    if avatar_url.trim().is_empty() { return Err("GitHub 头像地址为空".into()); }
+    let img = state.client.get(&avatar_url)
+        .header("User-Agent", "MusicHub")
+        .send().await.map_err(|e| format!("GitHub 头像下载失败: {e}"))?;
+    if !img.status().is_success() {
+        return Err(format!("GitHub 头像下载失败: HTTP {}", img.status()));
+    }
+    let ct = img.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("image/png").to_string();
+    let mime = if ct.to_ascii_lowercase().contains("jpeg") || ct.to_ascii_lowercase().contains("jpg") { "image/jpeg" }
+        else if ct.to_ascii_lowercase().contains("webp") { "image/webp" }
+        else { "image/png" };
+    let bytes = img.bytes().await.map_err(|e| format!("GitHub 头像读取失败: {e}"))?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 { return Err("GitHub 头像大小无效".into()); }
+    let avatar_data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+    Ok(json!({
+        "login": login,
+        "name": name,
+        "avatar_url": avatar_url,
+        "avatar_data": avatar_data,
+    }))
+}
+
+#[tauri::command]
+fn delete_download_file(path: String) -> Result<Value, String> {
+    let raw = path.trim();
+    if raw.is_empty() { return Err("文件路径为空".into()); }
+    let p = PathBuf::from(raw);
+    if !p.exists() { return Ok(json!({"deleted": false, "missing": true})); }
+    if !p.is_file() { return Err("目标不是文件".into()); }
+    std::fs::remove_file(&p).map_err(|e| format!("删除歌曲文件失败: {e}"))?;
+    Ok(json!({"deleted": true, "missing": false}))
 }
 
 #[tauri::command]
@@ -3200,6 +3289,8 @@ struct FinalizeRequest {
     want_sidecar: bool,
     want_embed: bool,
     write_metadata: bool,
+    /// Forced comment (NetEase song id marker); written even when metadata is off.
+    comment: Option<String>,
     channel_limit: media::ChannelLimit,
     quality_label: String,
 }
@@ -3293,7 +3384,7 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
         None
     };
     let expect_cover = req.write_metadata && req.cover.is_some();
-    if let Err(e) = tagger::write_tags(&candidate, &req.meta, req.cover.as_deref(), embed, req.write_metadata) {
+    if let Err(e) = tagger::write_tags_ext(&candidate, &req.meta, req.cover.as_deref(), embed, req.write_metadata, req.comment.as_deref()) {
         let _ = std::fs::remove_file(&candidate);
         return Err(format!("写入标准元数据失败: {e}"));
     }
@@ -3314,7 +3405,7 @@ fn finalize_and_standardize(req: FinalizeRequest) -> Result<FinalizeResult, Stri
     }
     let expected_title = if req.write_metadata { req.meta.title.as_str() } else { "" };
     let cover_max = req.cover_max_side.max(1);
-    if let Err(e) = tagger::verify_tags(&candidate, expected_title, expect_cover, embed.is_some(), cover_max) {
+    if let Err(e) = tagger::verify_tags(&candidate, expected_title, expect_cover, embed.is_some(), cover_max, req.comment.as_deref()) {
         let _ = std::fs::remove_file(&candidate);
         return Err(format!("输出标签校验未通过，未生成文件: {e}"));
     }
@@ -3403,7 +3494,7 @@ async fn download_song(
     let base = if auto_number && number.is_some() {
         format!("{:03} {}", number.unwrap_or(0), title)
     } else {
-        format_song_name(&settings.netease_naming, title, &artist)
+        format_song_name(&settings.netease_naming, title, &artist, album)
     };
     let (dir, dir_warning) = resolve_download_dir(&mut settings, false);
     let dir_fallback = dir_warning.is_some();
@@ -3499,7 +3590,9 @@ async fn download_song(
     let req = FinalizeRequest {
         part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover,
         cover_max_side: if want_cover { cover_cap } else { 0 },
-        lyric_text, want_sidecar, want_embed, write_metadata, channel_limit, quality_label: original_label,
+        lyric_text, want_sidecar, want_embed, write_metadata,
+        comment: Some(tagger::netease_id_comment(song_id)),
+        channel_limit, quality_label: original_label,
     };
     let fin = tauri::async_runtime::spawn_blocking(move || finalize_and_standardize(req))
         .await.map_err(|e| format!("音频处理线程异常: {e}"))??;
@@ -3836,7 +3929,7 @@ async fn qq_download(
     let base = if auto_number && number.is_some() {
         format!("{:03} {}", number.unwrap_or(0), title)
     } else {
-        format_song_name(&settings.qq_naming, title, &artist)
+        format_song_name(&settings.qq_naming, title, &artist, album)
     };
     let (dir, dir_warning) = resolve_download_dir(&mut settings, true);
     let dir_fallback = dir_warning.is_some();
@@ -3936,8 +4029,9 @@ async fn qq_download(
     let req = FinalizeRequest {
         part: part.clone(), dir: dir.clone(), base: base.clone(), meta, cover,
         cover_max_side: if want_cover { cover_cap } else { 0 },
-        lyric_text, want_sidecar, want_embed, write_metadata, channel_limit,
-        quality_label: qq_quality_display(&actual_quality),
+        lyric_text, want_sidecar, want_embed, write_metadata,
+        comment: None,
+        channel_limit, quality_label: qq_quality_display(&actual_quality),
     };
     let fin = tauri::async_runtime::spawn_blocking(move || finalize_and_standardize(req))
         .await.map_err(|e| format!("音频处理线程异常: {e}"))??;
@@ -4050,7 +4144,7 @@ fn selftest() {
             Ok(v) => println!("song_url_fallback(jymaster): requested={} level={} type={} sr={}", v["requested"], v["level"], v["type"], v["sr"]),
             Err(e) => println!("song_url_fallback: ERR {e}"),
         }
-        println!("naming default: {} | custom: {}", format_song_name("{title} - {artist}", "晴天", "周杰伦"), format_song_name("{artist} - {title}", "晴天", "周杰伦"));
+        println!("naming default: {} | custom: {}", format_song_name("{title} - {artist}", "晴天", "周杰伦", "叶惠美"), format_song_name("{artist} - {title}", "晴天", "周杰伦", "叶惠美"));
         println!("disk_free(temp): {} | huge_check: {:?}", free_space_bytes(&std::env::temp_dir()).map(fmt_size).unwrap_or_default(), check_disk_space(&std::env::temp_dir(), u64::MAX));
         match netease::lyric(&client, 1345508968, &cookie).await {
             Ok((a, b)) => println!("lyric: orig={} trans={}", a.len(), b.len()),
@@ -4360,6 +4454,416 @@ fn notify_existing_instance() {
     }
 }
 
+// ==================== Convert & Repair ====================
+
+const AUDIO_FILE_EXTS: &[&str] = &[
+    "mp3", "flac", "m4a", "mp4", "aac", "ogg", "opus", "wav", "wma", "ape", "wv", "aiff", "aif", "av3a", "mka",
+];
+
+fn parse_netease_song_id(comment: &str) -> Option<i64> {
+    let raw = comment.trim();
+    if raw.is_empty() { return None; }
+    let after = raw.strip_prefix(tagger::NETEASE_ID_COMMENT_PREFIX).unwrap_or(raw);
+    for part in after.split(|c: char| !c.is_ascii_digit()) {
+        if part.len() >= 5 && part.len() <= 18 {
+            if let Ok(v) = part.parse::<i64>() {
+                if v > 0 { return Some(v); }
+            }
+        }
+    }
+    None
+}
+
+/// Show the modern Windows Explorer-style multi-select audio file dialog.
+fn show_audio_files_dialog(owner_raw: Option<isize>, default_path: Option<String>, title: Option<String>) -> Result<Vec<String>, String> {
+    use windows::core::{IUnknown, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    };
+    const CANCELLED: u32 = 0x800704C7;
+    let title_text = title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "选择音频文件".to_string());
+    let initial_dir = default_path.unwrap_or_default().trim().to_string();
+    run_sta_dialog(move || {
+        let owner = owner_raw.map(|v| HWND(v as *mut core::ffi::c_void));
+        let title_w = wide_null(&title_text);
+        let ok_w = wide_null("打开");
+        let filter_name = wide_null("音频文件");
+        let filter_spec = wide_null("*.mp3;*.flac;*.m4a;*.mp4;*.aac;*.ogg;*.opus;*.wav;*.wma;*.ape;*.wv;*.aiff;*.aif;*.av3a;*.mka");
+        let all_name = wide_null("所有文件 (*.*)");
+        let all_spec = wide_null("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(filter_name.as_ptr()), pszSpec: PCWSTR(filter_spec.as_ptr()) },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all_name.as_ptr()), pszSpec: PCWSTR(all_spec.as_ptr()) },
+        ];
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("无法打开文件选择窗口: {e}"))?;
+            let opts = dialog.GetOptions().unwrap_or_default();
+            dialog.SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .map_err(|e| format!("无法初始化文件选择窗口: {e}"))?;
+            dialog.SetFileTypes(&filters).map_err(|e| format!("无法设置文件类型: {e}"))?;
+            let _ = dialog.SetFileTypeIndex(1);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _ = dialog.SetOkButtonLabel(PCWSTR(ok_w.as_ptr()));
+            if !initial_dir.is_empty() {
+                let init_dir = if Path::new(&initial_dir).is_file() {
+                    Path::new(&initial_dir).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or(initial_dir.clone())
+                } else { initial_dir.clone() };
+                let init_w = wide_null(&init_dir);
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(init_w.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            match dialog.Show(owner) {
+                Ok(()) => {}
+                Err(e) if e.code().0 as u32 == CANCELLED => return Ok(Vec::new()),
+                Err(e) => return Err(format!("文件选择窗口打开失败: {e}")),
+            }
+            let results: IShellItemArray = dialog.GetResults().map_err(|e| format!("无法获取所选文件: {e}"))?;
+            let count = results.GetCount().map_err(|e| format!("无法读取所选文件数量: {e}"))?;
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let item: IShellItem = results.GetItemAt(i).map_err(|e| format!("无法读取所选文件: {e}"))?;
+                let display = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| format!("无法读取所选文件路径: {e}"))?;
+                let path = display.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(display.0 as *const core::ffi::c_void));
+                if !path.trim().is_empty() && Path::new(path.trim()).is_file() {
+                    paths.push(path.trim().to_string());
+                }
+            }
+            Ok(paths)
+        }
+    })
+}
+
+#[tauri::command]
+async fn pick_audio_files(app: AppHandle, default_path: Option<String>, title: Option<String>) -> Result<Vec<String>, String> {
+    let owner_raw = main_window_owner_raw(&app);
+    tauri::async_runtime::spawn_blocking(move || show_audio_files_dialog(owner_raw, default_path, title))
+        .await
+        .map_err(|e| format!("文件选择线程异常: {e}"))?
+}
+
+fn collect_audio_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit { return; }
+    let entries = match std::fs::read_dir(dir) { Ok(e) => e, Err(_) => return };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= limit { return; }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') { continue; }
+        if p.is_dir() {
+            collect_audio_files(&p, out, limit);
+        } else if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
+                if AUDIO_FILE_EXTS.contains(&ext.as_str()) {
+                    out.push(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn scan_audio_folder(path: String) -> Result<Vec<String>, String> {
+    let dir = PathBuf::from(path.trim());
+    if !dir.is_dir() { return Err("文件夹不存在或不可访问".into()); }
+    let mut out = Vec::new();
+    collect_audio_files(&dir, &mut out, 3000);
+    Ok(out)
+}
+
+fn probe_audio_file_sync(path: &str) -> Result<Value, String> {
+    let p = PathBuf::from(path.trim());
+    if !p.is_file() { return Err("文件不存在或不可访问".into()); }
+    let ffmpeg = media::ffmpeg_path()?;
+    let info = media::probe(&ffmpeg, &p)?;
+    let comment = tagger::read_comment(&p).unwrap_or_default();
+    let netease_id = parse_netease_song_id(&comment);
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    Ok(json!({
+        "path": p.to_string_lossy(),
+        "file_name": p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        "ext": ext,
+        "container": info.container,
+        "codec": info.codec,
+        "profile": info.profile,
+        "sample_rate": info.sample_rate,
+        "channels": info.channels,
+        "bit_rate": info.bit_rate,
+        "bitrate_kbps": if info.bit_rate > 0 { (info.bit_rate + 500) / 1000 } else { 0 },
+        "bits_per_sample": info.bits_per_sample,
+        "duration_secs": info.duration_secs,
+        "lossless": info.is_lossless_codec(),
+        "comment": comment,
+        "netease_id": netease_id,
+    }))
+}
+
+#[tauri::command]
+async fn probe_audio_file(path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_audio_file_sync(&path))
+        .await
+        .map_err(|e| format!("音频探测线程异常: {e}"))?
+}
+
+fn convert_audio_file_sync(path: String, options: Value) -> Result<Value, String> {
+    let src = PathBuf::from(path.trim());
+    if !src.is_file() { return Err("文件不存在或不可访问".into()); }
+    let ffmpeg = media::ffmpeg_path()?;
+    let info = media::probe(&ffmpeg, &src)?;
+    let format = options["format"].as_str().unwrap_or("mp3").to_string();
+    let sample_rate = options["sampleRate"].as_str().and_then(|s| s.parse::<u32>().ok());
+    let bitrate_kbps = options["bitrate"].as_str().and_then(|s| s.parse::<u32>().ok());
+    let channels = media::ChannelLimit::from_setting(options["channels"].as_str().unwrap_or("original"));
+    let keep_metadata = options["keepMetadata"].as_bool().unwrap_or(true);
+    let keep_cover = options["keepCover"].as_bool().unwrap_or(true);
+    let keep_lyrics = options["keepLyrics"].as_bool().unwrap_or(true);
+    let resolved = media::resolve_convert_format(&format, &info)?.to_string();
+    let src_parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let settings = load_settings();
+    let parent = if !settings.convert_output_dir.trim().is_empty() {
+        PathBuf::from(settings.convert_output_dir.trim())
+    } else { src_parent };
+    std::fs::create_dir_all(&parent).map_err(|e| format!("无法创建输出文件夹: {e}"))?;
+    let tmp = temp_output_path(&parent, &resolved);
+    let spec = media::ConvertSpec { format, sample_rate, bitrate_kbps, channels };
+    let out_info = match media::convert_audio(&ffmpeg, &src, &tmp, &info, &spec) {
+        Ok(i) => i,
+        Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
+    };
+    // Preserve requested metadata / cover / lyrics from the source file.
+    let extracted = if keep_metadata || keep_cover || keep_lyrics {
+        match tagger::read_tags(&src) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                if keep_metadata || keep_cover || keep_lyrics {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("读取源标签失败: {e}"));
+                }
+                None
+            }
+        }
+    } else { None };
+    let mut notes: Vec<String> = Vec::new();
+    let mut expected_cover = false;
+    let mut expected_lyrics = false;
+    let mut expected_comment: Option<String> = None;
+    let mut expected_title = String::new();
+    if let Some(ex) = extracted {
+        let meta = if keep_metadata { ex.meta } else {
+            tagger::SongMeta { title: String::new(), artist: String::new(), album: String::new(), year: None, track: None, disc: None }
+        };
+        let cover_bytes = if keep_cover {
+            ex.cover.as_deref().and_then(|b| match tagger::ensure_cover_jpeg(b, tagger::HQ_COVER_MAX_SIDE, 88) {
+                Ok(j) => Some(j),
+                Err(e) => { notes.push(format!("封面保留失败: {e}")); None }
+            })
+        } else { None };
+        let lyrics_ref = if keep_lyrics { ex.lyrics.as_deref().filter(|s| !s.trim().is_empty()) } else { None };
+        let comment_ref = if keep_metadata { ex.comment.as_deref() } else { None };
+        if keep_metadata || cover_bytes.is_some() || lyrics_ref.is_some() {
+            if let Err(e) = tagger::write_tags_ext(&tmp, &meta, cover_bytes.as_deref(), lyrics_ref, keep_metadata, comment_ref) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("写入输出标签失败: {e}"));
+            }
+            expected_title = if keep_metadata { meta.title.clone() } else { String::new() };
+            expected_cover = cover_bytes.is_some();
+            expected_lyrics = lyrics_ref.is_some();
+            expected_comment = if keep_metadata { comment_ref.map(|s| s.to_string()) } else { None };
+            if let Err(e) = tagger::verify_tags(&tmp, &expected_title, expected_cover, expected_lyrics, tagger::HQ_COVER_MAX_SIDE, expected_comment.as_deref()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("输出标签校验失败: {e}"));
+            }
+        }
+    }
+    // Choose a non-conflicting output name in the output directory.
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+    let mut final_path = parent.join(format!("{stem} (转换).{resolved}"));
+    let mut n = 2;
+    while final_path.exists() {
+        final_path = parent.join(format!("{stem} (转换) ({n}).{resolved}"));
+        n += 1;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &final_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("保存输出文件失败: {e}"));
+    }
+    let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({
+        "path": final_path.to_string_lossy(),
+        "format": resolved,
+        "container": out_info.container,
+        "codec": out_info.codec,
+        "sample_rate": out_info.sample_rate,
+        "channels": out_info.channels,
+        "bit_rate": out_info.bit_rate,
+        "bits_per_sample": out_info.bits_per_sample,
+        "size": size,
+        "kept": {"metadata": keep_metadata, "cover": expected_cover, "lyrics": expected_lyrics},
+        "warning": notes.join("；"),
+    }))
+}
+
+#[tauri::command]
+async fn convert_audio_file(path: String, options: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || convert_audio_file_sync(path, options))
+        .await
+        .map_err(|e| format!("转码线程异常: {e}"))?
+}
+
+#[tauri::command]
+async fn repair_audio_file(state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    let src = PathBuf::from(path.trim());
+    if !src.is_file() { return Err("文件不存在或不可访问".into()); }
+    let comment = tagger::read_comment(&src).unwrap_or_default();
+    let song_id = parse_netease_song_id(&comment).ok_or_else(|| "歌曲备注中没有有效的网易云歌曲 ID".to_string())?;
+    let mut settings = load_settings();
+    let cookie = cookie_of(&state);
+    let raw = netease::raw_song_detail(&state.client, song_id, &cookie).await?;
+    if raw.is_null() || raw["name"].as_str().unwrap_or("").trim().is_empty() {
+        return Err("网易云歌曲不存在或已下架".into());
+    }
+    let title = raw["name"].as_str().unwrap_or("未知歌曲").to_string();
+    let artist = raw["ar"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    let album = raw["al"]["name"].as_str().unwrap_or("").to_string();
+    let pic_url = raw["al"]["picUrl"].as_str().unwrap_or("").to_string();
+    let mut year = None;
+    let ms = raw["publishTime"].as_i64().or_else(|| raw["al"]["publishTime"].as_i64()).unwrap_or(0);
+    if ms > 0 {
+        if let Some(dt) = chrono::DateTime::from_timestamp(ms / 1000, 0) {
+            year = chrono::Datelike::year(&dt).try_into().ok();
+        }
+    }
+    let track = raw["no"].as_u64().map(|v| v as u32).filter(|v| *v > 0);
+    let write_metadata = settings.metadata_write;
+    let hq_cover = settings.hq_cover;
+    let cover_limit = settings.cover_limit;
+    let want_sidecar = settings.lyrics_sidecar;
+    let want_embed = settings.lyrics_embed;
+    let translation_mode = lyrics::TranslationMode::from_setting(&settings.lyrics_translation);
+    let channel_limit = media::ChannelLimit::from_setting(&settings.channels);
+    let cover_cap: u32 = if hq_cover { tagger::HQ_COVER_MAX_SIDE } else { cover_limit };
+    let want_cover = write_metadata && cover_cap > 0;
+    let mut notes: Vec<String> = Vec::new();
+
+    let fetch_lyrics = |want: bool| {
+        let client = state.client.clone();
+        let ck = cookie.clone();
+        async move {
+            if !want { return (String::new(), Vec::<String>::new()); }
+            let mut notes = Vec::new();
+            match netease::lyric(&client, song_id, &ck).await {
+                Ok((orig, trans)) => {
+                    let text = lyrics::format_download_lyrics_mode(&orig, &trans, translation_mode);
+                    if text.trim().is_empty() { notes.push("未找到歌词".to_string()); }
+                    (text, notes)
+                }
+                Err(e) => { notes.push(format!("歌词获取失败: {e}")); (String::new(), notes) }
+            }
+        }
+    };
+    let fetch_cover = |want: bool| {
+        let client = state.client.clone();
+        let pic = pic_url.clone();
+        async move {
+            if !want { return (None, Vec::<String>::new()); }
+            if pic.trim().is_empty() { return (None, vec!["缺少封面地址".to_string()]); }
+            let mut candidates: Vec<String> = Vec::new();
+            if hq_cover {
+                for size in [1200u32, 800] {
+                    let u = ne_cover_with_size(&pic, size);
+                    if !u.is_empty() && !candidates.contains(&u) { candidates.push(u); }
+                }
+            }
+            if !candidates.contains(&pic) { candidates.push(pic); }
+            match fetch_cover_as_jpeg(&client, &candidates, Some("https://music.163.com/"), cover_cap).await {
+                Ok(jpeg) => (Some(jpeg), Vec::new()),
+                Err(e) => (None, vec![e]),
+            }
+        }
+    };
+    let meta = tagger::SongMeta { title: title.clone(), artist: artist.clone(), album: album.clone(), year, track, disc: None };
+    let id_comment = tagger::netease_id_comment(song_id);
+
+    let _ = settings.repair_upgrade_audio;
+    {
+        let requested_quality = settings.repair_quality.clone();
+        let url_info = netease::song_url_with_fallback(&state.client, song_id, &requested_quality, &cookie).await?;
+        let url = url_info["url"].as_str().unwrap_or("").to_string();
+        if url.is_empty() { return Err("无可用播放链接".into()); }
+        let actual_quality = url_info["level"].as_str().filter(|s| !s.is_empty()).unwrap_or(&requested_quality).to_string();
+        let typ = url_info["type"].as_str().unwrap_or("").to_lowercase();
+        let ext = match typ.as_str() {
+            "flac" => "flac", "mp3" => "mp3", "m4a" => "m4a", "mp4" => "mp4",
+            "ogg" => "ogg", "av3a" => "av3a", _ => "bin",
+        };
+        let src_parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let parent = if !settings.convert_output_dir.trim().is_empty() {
+            PathBuf::from(settings.convert_output_dir.trim())
+        } else { src_parent };
+        std::fs::create_dir_all(&parent).map_err(|e| format!("无法创建输出文件夹: {e}"))?;
+        let part = temp_output_path(&parent, &format!("{ext}.part"));
+        let api_size = url_info["size"].as_u64().filter(|v| *v > 0);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (pause_tx, mut pause_rx) = watch::channel(false);
+        let refresh_client = state.client.clone();
+        let refresh_cookie = cookie.clone();
+        let refresh_quality = requested_quality.clone();
+        let mut refresh = move || -> DlUrlFuture {
+            let c = refresh_client.clone();
+            let ck = refresh_cookie.clone();
+            let q = refresh_quality.clone();
+            Box::pin(async move {
+                let info = netease::song_url_with_fallback(&c, song_id, &q, &ck).await?;
+                let u = info["url"].as_str().unwrap_or("").to_string();
+                if u.is_empty() { return Err("无可用播放链接".to_string()); }
+                Ok((u, info["size"].as_u64().filter(|v| *v > 0)))
+            })
+        };
+        let mut on_event = |_ev: &DlEvent| {};
+        let dl = stream_download_resilient(
+            media_client(), &url, "https://music.163.com/", &part, api_size, false, false, &parent,
+            &mut cancel_rx, &mut pause_rx, &mut on_event, &mut refresh,
+        ).await;
+        let _keep_channels = (cancel_tx, pause_tx);
+        match dl {
+            Ok(_) => {}
+            Err(DlError::Cancelled) => { let _ = std::fs::remove_file(&part); return Err("已取消下载".into()); }
+            Err(DlError::Fatal(msg)) => { let _ = std::fs::remove_file(&part); return Err(msg); }
+        }
+        let want_lyrics = want_sidecar || want_embed;
+        let (lyric_text, mut lynotes) = fetch_lyrics(want_lyrics).await;
+        notes.append(&mut lynotes);
+        let (cover, mut cvnotes) = fetch_cover(want_cover).await;
+        notes.append(&mut cvnotes);
+        let base = format_song_name(&settings.netease_naming, &title, &artist, &album);
+        let original_label = netease_quality_display(&actual_quality, url_info["sr"].as_u64().unwrap_or(0) as u32, &typ);
+        let req = FinalizeRequest {
+            part: part.clone(), dir: parent, base, meta, cover,
+            cover_max_side: if want_cover { cover_cap } else { 0 },
+            lyric_text, want_sidecar, want_embed, write_metadata,
+            comment: Some(id_comment),
+            channel_limit, quality_label: original_label,
+        };
+        let fin = tauri::async_runtime::spawn_blocking(move || finalize_and_standardize(req))
+            .await.map_err(|e| format!("音频处理线程异常: {e}"))??;
+        let mut warnings = notes;
+        warnings.extend(fin.notes);
+        return Ok(json!({
+            "upgraded": true, "path": fin.path.to_string_lossy(), "lrc": fin.lrc_path.map(|p| p.to_string_lossy().to_string()),
+            "size": fin.size, "format": fin.final_ext, "label": fin.label, "quality": actual_quality,
+            "transcoded": fin.transcoded, "warning": warnings.join("；"), "song_id": song_id,
+        }));
+    }
+
+}
+
 fn main() {
     if std::env::var("MUSIC_HUB_SELFTEST").ok().as_deref() == Some("1") {
         selftest();
@@ -4447,6 +4951,7 @@ fn main() {
             search_albums, search_artists, album_detail, artist_detail,
             download_song, cancel_download, pause_download, get_settings, get_default_dirs, open_download_folder, save_settings, play_url, get_lyrics, get_rich_lyrics, fetch_cover,
             begin_download_hold, end_download_hold, force_close_app, toggle_fullscreen, smtc_update, app_version, system_language, pick_folder,
+            delete_download_file, github_profile, pick_audio_files, scan_audio_folder, probe_audio_file, convert_audio_file, repair_audio_file,
             qq_import, qq_status, qq_logout, qq_search, qq_daily, qq_liked, qq_set_like, qq_playlists, qq_playlist_tracks, qq_resolve, qq_download,
             qq_search_albums, qq_search_artists, qq_album_detail, qq_artist_detail,
             qq_login_start, qq_login_poll, export_cookie_bundle, import_cookie_bundle

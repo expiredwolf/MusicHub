@@ -32,7 +32,7 @@
       <button class="nav-item active" data-view="home" title="发现" data-i18n-title="发现"><morph-icon class="ico" data-icon="compass" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="发现">发现</span></button>
       <button class="nav-item" data-view="search" title="搜索下载" data-i18n-title="搜索下载"><morph-icon class="ico" data-icon="search" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="搜索下载">搜索下载</span></button>
       <button class="nav-item" data-view="library" title="我的音乐" data-i18n-title="我的音乐"><morph-icon class="ico" data-icon="heart" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="我的音乐">我的音乐</span></button>
-      <button class="nav-item" data-view="downloads" id="navDownloads" title="下载" data-i18n-title="下载"><morph-icon class="ico" id="navDownloadsIcon" data-icon="download" data-size="18" data-stroke="1.8"></morph-icon><span id="navDownloadsText" data-i18n="下载">下载</span></button>
+      <button class="nav-item" data-view="downloads" id="navDownloads" title="任务" data-i18n-title="任务"><morph-icon class="ico" id="navDownloadsIcon" data-icon="save" data-size="18" data-stroke="1.8"></morph-icon><span id="navDownloadsText" data-i18n="任务">任务</span></button>
       <button class="nav-item" data-view="account" title="账号" data-i18n-title="账号"><morph-icon class="ico" data-icon="user-round" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="账号">账号</span></button>
       <button class="nav-item" data-view="settings" title="设置" data-i18n-title="设置"><morph-icon class="ico" data-icon="settings" data-size="18" data-stroke="1.8"></morph-icon><span data-i18n="设置">设置</span></button>
     </nav>
@@ -291,6 +291,21 @@
           </section>
 
           <section class="settings-group">
+            <h3 class="settings-l2" data-i18n="下载记录">下载记录</h3>
+            <div class="settings-group-body">
+              <div class="settings-row settings-row-top">
+                <div class="settings-row-text">
+                  <div class="settings-row-title-line">
+                    <label class="settings-row-label" for="setDeleteFileWithRecord" data-i18n="删除已下载记录同时删除歌曲文件">删除已下载记录同时删除歌曲文件</label>
+                  </div>
+                  <div class="settings-row-desc" data-i18n="开启后，移出已下载记录或清空已下载列表时会同时删除对应的音频文件（默认开启）">开启后，移出已下载记录或清空已下载列表时会同时删除对应的音频文件（默认开启）</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setDeleteFileWithRecord"><span class="switch-slider"></span></label>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-group">
             <h3 class="settings-l2" data-i18n="命名与编号">命名与编号</h3>
             <div class="settings-group-body">
               <div class="settings-row">
@@ -308,6 +323,7 @@
                   <span class="muted small" data-i18n="可选按钮：">可选按钮：</span>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('ne','{artist}')" data-i18n="艺术家">艺术家</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('ne','{title}')" data-i18n="标题">标题</button>
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('ne','{album}')" data-i18n="专辑">专辑</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="resetNaming('ne')" data-i18n="恢复默认">恢复默认</button>
                   <span class="muted small" data-i18n="“ - ”等分隔符请手动输入">“ - ”等分隔符请手动输入</span>
                 </div>
@@ -320,6 +336,7 @@
                   <span class="muted small" data-i18n="可选按钮：">可选按钮：</span>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('qq','{artist}')" data-i18n="艺术家">艺术家</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('qq','{title}')" data-i18n="标题">标题</button>
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="insertNaming('qq','{album}')" data-i18n="专辑">专辑</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick="resetNaming('qq')" data-i18n="恢复默认">恢复默认</button>
                   <span class="muted small" data-i18n="“ - ”等分隔符请手动输入">“ - ”等分隔符请手动输入</span>
                 </div>
@@ -354,6 +371,7 @@
                 <select id="setDevicePreset" class="select settings-control">
                   <option value="mp3" data-i18n="普通 MP3">普通 MP3</option>
                   <option value="pen" data-i18n="点读笔">点读笔</option>
+                  <option value="bbk" data-i18n="步步高词典笔">步步高词典笔</option>
                   <option value="default" data-i18n="默认">默认</option>
                 </select>
               </div>
@@ -399,29 +417,265 @@
             </div>
           </section>
         </div>
+
+        <h2 class="settings-l1" data-i18n="转换与修复">转换与修复</h2>
+        <div class="settings-l1-body">
+          <section class="settings-group">
+            <h3 class="settings-l2" data-i18n="转码默认设置">转码默认设置</h3>
+            <div class="settings-group-body">
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertFormat" data-i18n="输出格式">输出格式</label>
+                <select id="setConvertFormat" class="select settings-control">
+                  <option value="mp3" data-i18n="MP3">MP3</option>
+                  <option value="flac" data-i18n="FLAC 无损">FLAC 无损</option>
+                  <option value="m4a" data-i18n="M4A (AAC)">M4A (AAC)</option>
+                  <option value="ogg" data-i18n="OGG Vorbis">OGG Vorbis</option>
+                  <option value="wav" data-i18n="WAV 无损">WAV 无损</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertSampleRate" data-i18n="采样率">采样率</label>
+                <select id="setConvertSampleRate" class="select settings-control">
+                  <option value="source" data-i18n="保持原采样率">保持原采样率</option>
+                  <option value="32000">32000 Hz</option>
+                  <option value="44100">44100 Hz</option>
+                  <option value="48000">48000 Hz</option>
+                  <option value="96000">96000 Hz</option>
+                  <option value="192000">192000 Hz</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertBitrate" data-i18n="比特率">比特率</label>
+                <select id="setConvertBitrate" class="select settings-control">
+                  <option value="source" data-i18n="保持原比特率">保持原比特率</option>
+                  <option value="128">128 kbps</option>
+                  <option value="160">160 kbps</option>
+                  <option value="192">192 kbps</option>
+                  <option value="256">256 kbps</option>
+                  <option value="320">320 kbps</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertChannels" data-i18n="声道">声道</label>
+                <select id="setConvertChannels" class="select settings-control">
+                  <option value="original" data-i18n="原始声道">原始声道</option>
+                  <option value="stereo" data-i18n="双声道">双声道</option>
+                  <option value="mono" data-i18n="单声道">单声道</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertKeepMetadata" data-i18n="保留元数据">保留元数据</label>
+                <label class="switch"><input type="checkbox" id="setConvertKeepMetadata"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertKeepCover" data-i18n="保留封面">保留封面</label>
+                <label class="switch"><input type="checkbox" id="setConvertKeepCover"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setConvertKeepLyrics" data-i18n="保留歌词">保留歌词</label>
+                <label class="switch"><input type="checkbox" id="setConvertKeepLyrics"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row settings-row-top">
+                <label class="settings-row-label" for="setConvertOutputDir" data-i18n="输出文件夹">输出文件夹</label>
+                <div class="input-with-btn settings-output-dir">
+                  <input class="input dir-picker" id="setConvertOutputDir" readonly placeholder="默认：原文件所在目录" data-i18n-placeholder="默认：原文件所在目录" onclick="pickConvertOutputDir()">
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="pickConvertOutputDir()" data-i18n="选择">选择</button>
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="clearConvertOutputDir()" data-i18n="默认">默认</button>
+                </div>
+              </div>
+              <div class="settings-row-desc" data-i18n="输出文件夹同时用于转码与补全信息输出；未设置时默认输出到原文件所在目录。">输出文件夹同时用于转码与补全信息输出；未设置时默认输出到原文件所在目录。</div>
+            </div>
+          </section>
+          <section class="settings-group">
+            <h3 class="settings-l2" data-i18n="补全信息默认设置">补全信息默认设置</h3>
+            <div class="settings-group-body">
+              <div class="settings-row settings-row-top">
+                <div class="settings-row-text">
+                  <label class="settings-row-label" for="setRepairQuality" data-i18n="全新下载音质">全新下载音质</label>
+                  <div class="settings-row-desc" data-i18n="补全信息会根据备注中的网易云歌曲 ID 按此音质重新下载音频，并补齐元数据、封面与歌词后输出；输出位置使用上方「输出文件夹」。">补全信息会根据备注中的网易云歌曲 ID 按此音质重新下载音频，并补齐元数据、封面与歌词后输出；输出位置使用上方「输出文件夹」。</div>
+                </div>
+                <select id="setRepairQuality" class="select settings-control">
+                  <option value="default" data-i18n-quality="默认（最高质量）">默认（最高质量）</option>
+                  <option value="standard" data-i18n-quality="标准 16bit 44.1kHz Mp3">标准 16bit 44.1kHz Mp3</option>
+                  <option value="exhigh" data-i18n-quality="极高 16bit 44.1kHz Mp3">极高 16bit 44.1kHz Mp3</option>
+                  <option value="lossless" data-i18n-quality="无损 16bit 44.1kHz Flac">无损 16bit 44.1kHz Flac</option>
+                  <option value="hires" data-i18n-quality="高解析 24bit 96kHz Flac">高解析 24bit 96kHz Flac</option>
+                  <option value="jyeffect" data-i18n-quality="高清臻音 24bit 96kHz Flac">高清臻音 24bit 96kHz Flac</option>
+                  <option value="sky" data-i18n-quality="沉浸环绕 24bit 96kHz Flac">沉浸环绕 24bit 96kHz Flac</option>
+                  <option value="jymaster" data-i18n-quality="超清母带 24bit 192kHz Flac">超清母带 24bit 192kHz Flac</option>
+                  <option value="dolby" data-i18n-quality="杜比全景声 24bit 48kHz Mp4">杜比全景声 24bit 48kHz Mp4</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setRepairMetaWrite" data-i18n="元数据写入">元数据写入</label>
+                <label class="switch"><input type="checkbox" id="setRepairMetaWrite"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setRepairHqCover" data-i18n="高质量专辑封面">高质量专辑封面</label>
+                <label class="switch"><input type="checkbox" id="setRepairHqCover"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setRepairLyricsTranslation" data-i18n="翻译">翻译</label>
+                <select id="setRepairLyricsTranslation" class="select settings-control">
+                  <option value="classic" data-i18n="经典">经典</option>
+                  <option value="standard" data-i18n="标准">标准</option>
+                  <option value="none" data-i18n="无">无</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setRepairLyricsSidecar" data-i18n="下载歌词文件">下载歌词文件</label>
+                <label class="switch"><input type="checkbox" id="setRepairLyricsSidecar"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setRepairLyricsEmbed" data-i18n="歌词写入">歌词写入</label>
+                <label class="switch"><input type="checkbox" id="setRepairLyricsEmbed"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row-desc" data-i18n="补全信息与下载共用「元数据 / 歌词」配置项，修改任意一处会自动同步。">补全信息与下载共用「元数据 / 歌词」配置项，修改任意一处会自动同步。</div>
+            </div>
+          </section>
+        </div>
       </div>
       <div class="panel settings-note">
         <div class="song-meta" id="settingsNote"></div>
       </div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.48</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.49</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+      </div>
+      <div class="panel settings-note settings-github" id="settingsGithub" style="margin-top:16px">
+        <img id="githubAvatar" class="github-avatar" alt="GitHub" referrerpolicy="no-referrer">
+        <div class="github-info">
+          <div class="github-name" id="githubName">expiredwolf</div>
+          <div class="muted small"><span data-i18n="GitHub">GitHub</span> · <span id="githubLogin">expiredwolf</span></div>
+        </div>
       </div>
     </section>
 
-    <!-- DOWNLOADS -->
+    <!-- TASKS: download / convert / repair / completed -->
     <section class="view" id="view-downloads">
-      <div class="panel">
-        <div class="section-head compact downloads-head">
-          <div><h2 data-i18n="下载任务">下载任务</h2><p class="muted" id="downloadSub">实时显示下载进度</p></div>
-          <button class="btn btn-ghost btn-sm btn-with-icon" id="clearAllTasksBtn" onclick="clearAllTasks()"><morph-icon data-icon="trash-2" data-size="14" data-stroke="2"></morph-icon><span data-i18n="全部清空">全部清空</span></button>
+      <div class="tasks-tabs-bar">
+        <div class="tabs tasks-tabs" id="taskTabs" role="tablist">
+          <button class="tab task-tab active" data-task-tab="download" onclick="switchTaskTab('download')"><morph-icon data-icon="download" data-size="15" data-stroke="2"></morph-icon><span data-i18n="下载">下载</span><span class="task-tab-count" id="taskDownloadCount">0</span></button>
+          <button class="tab task-tab" data-task-tab="convert" onclick="switchTaskTab('convert')"><morph-icon data-icon="wrench" data-size="15" data-stroke="2"></morph-icon><span data-i18n="转码">转码</span></button>
+          <button class="tab task-tab" data-task-tab="repair" onclick="switchTaskTab('repair')"><morph-icon data-icon="file-audio" data-size="15" data-stroke="2"></morph-icon><span data-i18n="补全">补全</span></button>
+          <button class="tab task-tab" data-task-tab="done" onclick="switchTaskTab('done')"><morph-icon data-icon="circle-check" data-size="15" data-stroke="2"></morph-icon><span data-i18n="已完成的任务">已完成的任务</span><span class="task-tab-count" id="taskDoneCount">0</span></button>
         </div>
-        <div class="task-section">
-          <div class="task-section-head"><h3 data-i18n="下载中">下载中</h3><span class="task-section-count" id="downloadActiveCount">0</span></div>
+        <button class="btn btn-ghost btn-sm btn-with-icon" id="clearTasksBtn" onclick="clearCurrentTaskTab()"><morph-icon data-icon="trash-2" data-size="14" data-stroke="2"></morph-icon><span id="clearTasksBtnText" data-i18n="清空下载中">清空下载中</span></button>
+      </div>
+      <div id="tasksPane-download" class="tasks-pane">
+        <div class="panel downloads-panel">
+          <div class="muted small downloads-sub" id="downloadSub">实时显示下载进度</div>
           <div id="downloadActiveList" class="task-list empty-state">暂无下载任务</div>
         </div>
-        <div class="task-section">
-          <div class="task-section-head"><h3 data-i18n="已下载">已下载</h3><span class="task-section-count" id="downloadDoneCount">0</span></div>
-          <div id="downloadDoneList" class="task-list empty-state">暂无已下载歌曲</div>
+      </div>
+      <div id="tasksPane-done" class="tasks-pane hidden">
+        <div class="panel downloads-panel">
+          <div id="completedTaskList" class="task-list empty-state">暂无已完成任务</div>
+        </div>
+      </div>
+      <div id="tasksPane-tools" class="tasks-pane hidden">
+        <div class="convert-page">
+          <div class="panel convert-import-panel">
+            <div class="section-head compact convert-import-head">
+              <div><h2 data-i18n="选择音频文件">选择音频文件</h2><p class="muted" data-i18n="导入需要转码或补全信息的音频文件">导入需要转码或补全信息的音频文件</p></div>
+              <div class="convert-import-actions">
+                <button class="btn btn-primary btn-sm btn-with-icon" onclick="convertPickFiles()"><morph-icon data-icon="file-input" data-size="15" data-stroke="2"></morph-icon><span data-i18n="导入文件">导入文件</span></button>
+                <button class="btn btn-ghost btn-sm btn-with-icon" onclick="convertPickFolder()"><morph-icon data-icon="folder-open" data-size="15" data-stroke="2"></morph-icon><span data-i18n="选择文件夹">选择文件夹</span></button>
+                <button class="btn btn-ghost btn-sm btn-with-icon" id="convertClearFilesBtn" onclick="convertClearFiles()"><morph-icon data-icon="x" data-size="15" data-stroke="2"></morph-icon><span data-i18n="清空列表">清空列表</span></button>
+              </div>
+            </div>
+            <div id="convertFileList" class="convert-file-list empty-state">尚未导入音频文件</div>
+          </div>
+          <div class="panel convert-options-panel">
+            <div id="convertModePanel-convert" class="convert-options">
+              <div class="convert-quick-grid">
+                <label class="convert-quick-field"><span data-i18n="输出格式">输出格式</span>
+                  <select id="cvFormat" class="select settings-control">
+                    <option value="mp3" data-i18n="MP3">MP3</option>
+                    <option value="flac" data-i18n="FLAC 无损">FLAC 无损</option>
+                    <option value="m4a" data-i18n="M4A (AAC)">M4A (AAC)</option>
+                    <option value="ogg" data-i18n="OGG Vorbis">OGG Vorbis</option>
+                    <option value="wav" data-i18n="WAV 无损">WAV 无损</option>
+                  </select>
+                </label>
+                <label class="convert-quick-field"><span data-i18n="采样率">采样率</span>
+                  <select id="cvSampleRate" class="select settings-control">
+                    <option value="source" data-i18n="保持原采样率">保持原采样率</option>
+                    <option value="32000">32000 Hz</option>
+                    <option value="44100">44100 Hz</option>
+                    <option value="48000">48000 Hz</option>
+                    <option value="96000">96000 Hz</option>
+                    <option value="192000">192000 Hz</option>
+                  </select>
+                </label>
+                <label class="convert-quick-field"><span data-i18n="比特率">比特率</span>
+                  <select id="cvBitrate" class="select settings-control">
+                    <option value="source" data-i18n="保持原比特率">保持原比特率</option>
+                    <option value="128">128 kbps</option>
+                    <option value="160">160 kbps</option>
+                    <option value="192">192 kbps</option>
+                    <option value="256">256 kbps</option>
+                    <option value="320">320 kbps</option>
+                  </select>
+                </label>
+                <label class="convert-quick-field"><span data-i18n="声道">声道</span>
+                  <select id="cvChannels" class="select settings-control">
+                    <option value="original" data-i18n="原始声道">原始声道</option>
+                    <option value="stereo" data-i18n="双声道">双声道</option>
+                    <option value="mono" data-i18n="单声道">单声道</option>
+                  </select>
+                </label>
+              </div>
+              <div class="convert-quick-checks">
+                <label class="convert-check"><input type="checkbox" id="cvKeepMetadata"><span data-i18n="保留元数据">保留元数据</span></label>
+                <label class="convert-check"><input type="checkbox" id="cvKeepCover"><span data-i18n="保留封面">保留封面</span></label>
+                <label class="convert-check"><input type="checkbox" id="cvKeepLyrics"><span data-i18n="保留歌词">保留歌词</span></label>
+              </div>
+              <div class="muted small" id="convertConstraintHint"></div>
+            </div>
+            <div id="convertModePanel-repair" class="convert-options hidden">
+              <div class="convert-quick-grid">
+                <label class="convert-quick-field"><span data-i18n="翻译">翻译</span>
+                  <select id="cvLyricsTranslation" class="select settings-control">
+                    <option value="classic" data-i18n="经典">经典</option>
+                    <option value="standard" data-i18n="标准">标准</option>
+                    <option value="none" data-i18n="无">无</option>
+                  </select>
+                </label>
+                <label class="convert-quick-field"><span data-i18n="全新下载音质">全新下载音质</span>
+                  <select id="cvRepairQuality" class="select settings-control">
+                    <option value="default" data-i18n-quality="默认（最高质量）">默认（最高质量）</option>
+                    <option value="standard" data-i18n-quality="标准 16bit 44.1kHz Mp3">标准 16bit 44.1kHz Mp3</option>
+                    <option value="exhigh" data-i18n-quality="极高 16bit 44.1kHz Mp3">极高 16bit 44.1kHz Mp3</option>
+                    <option value="lossless" data-i18n-quality="无损 16bit 44.1kHz Flac">无损 16bit 44.1kHz Flac</option>
+                    <option value="hires" data-i18n-quality="高解析 24bit 96kHz Flac">高解析 24bit 96kHz Flac</option>
+                    <option value="jyeffect" data-i18n-quality="高清臻音 24bit 96kHz Flac">高清臻音 24bit 96kHz Flac</option>
+                    <option value="sky" data-i18n-quality="沉浸环绕 24bit 96kHz Flac">沉浸环绕 24bit 96kHz Flac</option>
+                    <option value="jymaster" data-i18n-quality="超清母带 24bit 192kHz Flac">超清母带 24bit 192kHz Flac</option>
+                    <option value="dolby" data-i18n-quality="杜比全景声 24bit 48kHz Mp4">杜比全景声 24bit 48kHz Mp4</option>
+                  </select>
+                </label>
+              </div>
+              <div class="convert-quick-checks">
+                <label class="convert-check"><input type="checkbox" id="cvMetaWrite"><span data-i18n="元数据写入">元数据写入</span></label>
+                <label class="convert-check"><input type="checkbox" id="cvHqCover"><span data-i18n="高质量专辑封面">高质量专辑封面</span></label>
+                <label class="convert-check"><input type="checkbox" id="cvLyricsSidecar"><span data-i18n="下载歌词文件">下载歌词文件</span></label>
+                <label class="convert-check"><input type="checkbox" id="cvLyricsEmbed"><span data-i18n="歌词写入">歌词写入</span></label>
+              </div>
+              <div class="muted small" data-i18n="补全信息会读取歌曲备注中的网易云歌曲 ID，按「全新下载音质」重新下载音频，并补齐元数据、封面与歌词后输出；输出位置使用下方「输出文件夹」。">补全信息会读取歌曲备注中的网易云歌曲 ID，按「全新下载音质」重新下载音频，并补齐元数据、封面与歌词后输出；输出位置使用下方「输出文件夹」。</div>
+            </div>
+            <div class="convert-output-row">
+              <span class="field-label" data-i18n="输出文件夹">输出文件夹</span>
+              <input id="cvOutputDir" class="input" readonly placeholder="默认：原文件所在目录" data-i18n-placeholder="默认：原文件所在目录" onclick="pickConvertOutputDir()">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="pickConvertOutputDir()" data-i18n="选择">选择</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="clearConvertOutputDir()" data-i18n="默认">默认</button>
+            </div>
+            <div class="convert-run-row">
+              <button class="btn btn-primary btn-with-icon" id="convertRunBtn" onclick="runConvertOrRepair()"><morph-icon id="convertRunIcon" data-icon="wrench" data-size="15" data-stroke="2"></morph-icon><span id="convertRunBtnText" data-i18n="开始转码">开始转码</span></button>
+              <span class="muted small" id="convertRunHint"></span>
+              <span class="muted small" id="convertRunStatus"></span>
+            </div>
+            <div class="convert-results" id="convertResults"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -543,6 +797,7 @@
       <button class="play-pill-btn play-queue-btn" onclick="togglePlaylistPanel()" title="播放列表" data-i18n-title="播放列表"><morph-icon data-icon="list-music" data-size="15" data-stroke="1.9"></morph-icon><span data-i18n="播放列表">播放列表</span> <span id="playQueueCount">0</span></button>
       <button class="play-pill-btn fav-pill-btn" id="playFavBtn" onclick="toggleFavorite()" title="收藏（暂无播放歌曲）" aria-label="收藏（暂无播放歌曲）" aria-pressed="false" disabled><morph-icon id="playFavIcon" data-icon="heart" data-size="15" data-stroke="1.9"></morph-icon><span class="fav-label" id="playFavText">收藏</span></button>
       <button class="play-pill-btn play-download-btn" onclick="playerDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲"><morph-icon data-icon="download" data-size="15" data-stroke="1.9"></morph-icon><span class="dl-label" data-i18n="下载">下载</span></button>
+      <button class="play-icon-btn" id="playFullscreenBtn" onclick="toggleFullscreenFromPlay()" title="全屏" data-i18n-title="全屏" aria-label="全屏" data-i18n-aria-label="全屏"><morph-icon id="playFullscreenIcon" data-icon="maximize" data-size="16" data-stroke="2"></morph-icon></button>
       <button class="play-icon-btn" onclick="closePlayerView()" title="收起" data-i18n-title="收起"><morph-icon data-icon="x" data-size="18" data-stroke="2"></morph-icon></button>
     </div>
   </div>
@@ -610,7 +865,10 @@
         <div class="play-top-title">COVER FLOW</div>
         <div class="cover-flow-count" id="coverFlowCount">0 / 0</div>
       </div>
-      <button class="play-icon-btn cover-flow-download" id="coverFlowDownload" onclick="coverFlowDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲" aria-label="下载当前歌曲" data-i18n-aria-label="下载当前歌曲"><morph-icon data-icon="download" data-size="18" data-stroke="1.9"></morph-icon></button>
+      <div class="cover-flow-top-actions">
+        <button class="play-icon-btn cover-flow-fullscreen" id="coverFlowFullscreenBtn" onclick="toggleFullscreenFromPlay()" title="全屏" data-i18n-title="全屏" aria-label="全屏" data-i18n-aria-label="全屏"><morph-icon id="coverFlowFullscreenIcon" data-icon="maximize" data-size="16" data-stroke="2"></morph-icon></button>
+        <button class="play-icon-btn cover-flow-download" id="coverFlowDownload" onclick="coverFlowDownload()" title="下载当前歌曲" data-i18n-title="下载当前歌曲" aria-label="下载当前歌曲" data-i18n-aria-label="下载当前歌曲"><morph-icon data-icon="download" data-size="18" data-stroke="1.9"></morph-icon></button>
+      </div>
     </div>
     <div class="cover-flow-stage" id="coverFlowStage">
       <div class="cover-flow-track" id="coverFlowTrack"></div>

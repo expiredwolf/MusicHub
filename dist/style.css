@@ -1605,3 +1605,110 @@ html[data-theme="light"] .info-tip-global { background: #fff; color: var(--text)
   #view-library.active { flex: 1 1 auto; min-height: 0; }
   #view-library.active.tracks-open { flex: 0 0 auto; }
 }
+
+/* ==================== v1.0.49 ==================== */
+/* Immersive full-window playback and Cover Flow: hide the custom titlebar
+   controls and remove their top spacing only while the play view is open. */
+html.play-open .titlebar { display: none !important; }
+html.play-open .play-top { padding-top: 14px; }
+html.play-open .cover-flow { padding-top: 0; }
+
+/* Touch devices can wake auto-hidden Cover Flow controls by touching/swiping. */
+@media (hover: none), (pointer: coarse) {
+  .cover-flow.cf-mouse-active .cover-flow-top { opacity: 1; transform: none; pointer-events: auto; }
+  .cover-flow.cf-mouse-active .cover-flow-nav { opacity: 1; pointer-events: auto; }
+  .cover-flow.cf-mouse-active .cover-flow-nav:disabled { opacity: .22; pointer-events: none; }
+  .cover-flow.cf-mouse-active .cover-flow-download { opacity: 1; pointer-events: auto; transform: none; }
+}
+
+/* NetEase playlist groups: let the outer group container be the single wheel
+   scroll area in the wide two-column library layout and inside fixed panels. */
+.playlist-groups { scrollbar-width: thin; overscroll-behavior: contain; }
+.playlist-groups .playlist-grid { max-height: none !important; overflow: visible !important; }
+@media (min-width: 1121px) {
+  #view-library #playlistCards.playlist-groups {
+    flex: 1 1 auto; min-height: 0; max-height: none !important; overflow-y: auto;
+  }
+}
+
+/* Download page tabs */
+.downloads-panel { min-height: 320px; }
+.downloads-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.downloads-tabs { display: inline-flex; align-items: center; gap: 6px; padding: 5px; border-radius: 13px; background: rgba(0, 0, 0, .25); flex-wrap: wrap; }
+.download-tab { border: 1px solid transparent; background: transparent; color: #9aa1b4; padding: 8px 14px; border-radius: 10px; font-size: 14px; display: inline-flex; align-items: center; gap: 8px; transition: .18s ease; }
+.download-tab:hover { color: #fff; background: rgba(255, 255, 255, .06); }
+.download-tab.active { color: #fff; font-weight: 600; background: rgba(255, 255, 255, .12); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .22); }
+.task-tab-count { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: rgba(255, 255, 255, .1); font-size: 11px; line-height: 20px; text-align: center; color: inherit; font-variant-numeric: tabular-nums; }
+.downloads-sub { margin: 10px 0 14px; }
+.download-tab-panel { min-height: 160px; }
+html[data-theme="light"] .downloads-tabs { background: rgba(20, 24, 40, .06); }
+html[data-theme="light"] .download-tab { color: var(--muted); }
+html[data-theme="light"] .download-tab:hover { color: var(--text); background: rgba(20, 24, 40, .07); }
+html[data-theme="light"] .download-tab.active { color: var(--text); background: #fff; box-shadow: 0 1px 4px rgba(20, 24, 40, .12), inset 0 0 0 1px rgba(20, 24, 40, .1); }
+html[data-theme="light"] .task-tab-count { background: rgba(20, 24, 40, .08); }
+
+/* Convert & Repair page */
+.convert-page { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+.convert-import-head { margin: 0 0 12px !important; flex-wrap: wrap; gap: 10px; }
+.convert-import-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.convert-file-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; }
+.convert-file-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 12px; background: rgba(255, 255, 255, .03); }
+.convert-file-main { flex: 1; min-width: 0; }
+.convert-file-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.convert-file-meta { font-size: 11px; color: var(--muted); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.convert-file-id { display: inline-flex; align-items: center; padding: 1px 6px; margin-left: 6px; border-radius: 999px; font-size: 10px; border: 1px solid var(--border); color: var(--muted); }
+.convert-file-id.ok { color: rgb(var(--theme-rgb)); border-color: rgba(var(--theme-rgb), .45); }
+.convert-file-remove { flex: 0 0 auto; }
+.convert-options-panel { display: flex; flex-direction: column; gap: 14px; }
+.convert-mode-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.convert-mode-tabs { margin-bottom: 0 !important; flex-wrap: nowrap; }
+.convert-mode-tabs .tab { white-space: nowrap; }
+.convert-options { display: flex; flex-direction: column; gap: 12px; }
+.convert-quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px 16px; }
+.convert-quick-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
+.convert-quick-field .settings-control { width: 100%; max-width: 100%; min-width: 0; }
+.convert-quick-checks { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; }
+.convert-check { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+.convert-check input { accent-color: var(--accent); width: 15px; height: 15px; }
+.convert-run-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 2px; }
+.convert-results { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.convert-result-row { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255, 255, 255, .03); font-size: 12px; line-height: 1.55; }
+.convert-result-row.ok { border-color: rgba(94, 224, 192, .35); }
+.convert-result-row.err { border-color: rgba(255, 107, 138, .4); color: #ffb3c0; }
+.convert-result-row.running { border-color: rgba(139, 124, 255, .4); }
+.convert-result-name { font-weight: 600; word-break: break-all; }
+.convert-result-detail { color: var(--muted); word-break: break-all; margin-top: 2px; }
+html[data-theme="light"] .convert-file-row, html[data-theme="light"] .convert-result-row { background: rgba(255, 255, 255, .72); }
+html[data-theme="light"] .convert-result-row.ok { border-color: rgba(20, 130, 110, .35); }
+html[data-theme="light"] .convert-result-row.err { color: #a83248; border-color: rgba(200, 50, 75, .35); }
+/* Convert options with unavailable (higher than source quality) choices greyed out. */
+.convert-quick-field select option:disabled { color: #666b7a; }
+
+/* ==================== v1.0.49b: tasks page, sidebar states, GitHub card ==================== */
+.tasks-tabs-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.tasks-tabs { margin-bottom: 0 !important; flex-wrap: wrap; }
+#clearTasksBtn.hidden { display: none !important; }
+.task-tab { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.task-tab morph-icon { display: inline-flex; flex: 0 0 auto; }
+.task-tab-count { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: rgba(255, 255, 255, .12); font-size: 11px; line-height: 20px; text-align: center; color: inherit; font-variant-numeric: tabular-nums; }
+.tasks-pane { min-width: 0; }
+.downloads-panel { min-height: 300px; }
+.convert-output-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.convert-output-row .field-label { flex: 0 0 auto; font-size: 12px; color: var(--muted); }
+.convert-output-row .input { flex: 1 1 260px; min-width: 0; }
+.settings-output-dir { flex: 1 1 320px; max-width: 560px; justify-content: flex-end; }
+.settings-output-dir .input { flex: 1 1 240px; min-width: 0; }
+.settings-github { display: flex; align-items: center; gap: 12px; }
+.github-avatar { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; flex: 0 0 44px; background: rgba(255, 255, 255, .08); border: 1px solid var(--border); }
+.github-info { min-width: 0; }
+.github-name { font-size: 14px; font-weight: 650; }
+.nav-item.is-converting .ico { animation: navWiggle 1.1s ease-in-out infinite; }
+@keyframes navWiggle { 0%, 100% { transform: rotate(-12deg); } 50% { transform: rotate(12deg); } }
+.cover-flow-top-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.cover-flow-download { margin-left: 0 !important; }
+.task-type-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10px; line-height: 18px; border: 1px solid var(--border); color: var(--muted); background: rgba(255, 255, 255, .05); }
+.task-type-badge morph-icon { color: inherit; }
+.task-card.done .task-type-badge.convert { color: rgb(var(--theme-rgb)); border-color: rgba(var(--theme-rgb), .4); }
+.task-card.done .task-type-badge.repair { color: var(--accent-2); border-color: rgba(94, 224, 192, .35); }
+.task-card.done .task-type-badge.download { color: var(--muted); }
+html[data-theme="light"] .task-tab-count { background: rgba(20, 24, 40, .08); }

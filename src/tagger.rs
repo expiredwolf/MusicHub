@@ -13,6 +13,10 @@ pub const HQ_COVER_MAX_SIDE: u32 = 4096;
 pub const DEFAULT_TITLE: &str = "未知歌曲";
 pub const DEFAULT_ARTIST: &str = "未知艺术家";
 pub const DEFAULT_ALBUM: &str = "未知专辑";
+/// Comment marker written into every NetEase-sourced download so the
+/// Convert & Repair page can recover the song id without extra metadata.
+pub const NETEASE_ID_COMMENT_PREFIX: &str = "MusicHub NetEase ID: ";
+pub fn netease_id_comment(id: i64) -> String { format!("{NETEASE_ID_COMMENT_PREFIX}{id}") }
 
 pub struct SongMeta {
     pub title: String,
@@ -193,14 +197,28 @@ pub fn write_metadata(
 /// All existing tags are removed first and a fresh standard tag is created
 /// (ID3v2.3 for MP3, Vorbis Comments for FLAC, iTunes ilst for M4A).  Metadata
 /// text is sanitised (no control / illegal characters).  When `write_meta` is
-/// false (the user disabled "写入元数据与封面"), only embedded lyrics (if
-/// requested) are written.
+/// false only embedded lyrics / cover / an explicit comment (such as the
+/// mandatory NetEase song id) are written.
 pub fn write_tags(
     path: &Path,
     meta: &SongMeta,
     cover: Option<&[u8]>,
     lyrics: Option<&str>,
     write_meta: bool,
+) -> Result<(), String> {
+    write_tags_ext(path, meta, cover, lyrics, write_meta, None)
+}
+
+/// Extended variant: `comment` overrides the default comment and is written
+/// even when `write_meta` is false (used for the mandatory NetEase song id).
+/// A non-empty `cover` is written independently of `write_meta`.
+pub fn write_tags_ext(
+    path: &Path,
+    meta: &SongMeta,
+    cover: Option<&[u8]>,
+    lyrics: Option<&str>,
+    write_meta: bool,
+    comment: Option<&str>,
 ) -> Result<(), String> {
     let ext = path
         .extension()
@@ -211,11 +229,15 @@ pub fn write_tags(
     let lyrics_clean = lyrics
         .map(crate::lyrics::sanitize_lrc_text)
         .filter(|t| !t.trim().is_empty());
+    let comment_clean = comment
+        .map(sanitize_meta_text)
+        .filter(|t| !t.is_empty());
+    let cover_bytes = cover.filter(|b| is_valid_cover_jpeg(b, HQ_COVER_MAX_SIDE));
 
     // Start from a clean slate so no non-standard frames from the source survive.
     strip_all_tags(path)?;
-    // Metadata disabled and no lyrics to embed → leave the file completely tag-free.
-    if !write_meta && lyrics_clean.is_none() {
+    // Nothing to write → leave the file completely tag-free.
+    if !write_meta && lyrics_clean.is_none() && comment_clean.is_none() && cover_bytes.is_none() {
         return Ok(());
     }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
@@ -249,20 +271,19 @@ pub fn write_tags(
             }
         }
         tag.insert_text(ItemKey::AlbumArtist, artist);
-        tag.insert_text(ItemKey::Comment, "Downloaded with MusicHub".to_string());
+        let comment_text = comment_clean.unwrap_or_else(|| "Downloaded with MusicHub".to_string());
+        tag.insert_text(ItemKey::Comment, comment_text);
+    } else if let Some(c) = comment_clean {
+        tag.insert_text(ItemKey::Comment, c);
+    }
+    if let Some(bytes) = cover_bytes {
         tag.remove_picture_type(PictureType::CoverFront);
-        if let Some(bytes) = cover {
-            // Callers normalise covers to the effective limit; allow up to the
-            // high-quality cap here (verify_tags checks the exact current cap).
-            if is_valid_cover_jpeg(bytes, HQ_COVER_MAX_SIDE) {
-                let pic = Picture::unchecked(bytes.to_vec())
-                    .pic_type(PictureType::CoverFront)
-                    .mime_type(MimeType::Jpeg)
-                    .description("Cover")
-                    .build();
-                tag.push_picture(pic);
-            }
-        }
+        let pic = Picture::unchecked(bytes.to_vec())
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Jpeg)
+            .description("Cover")
+            .build();
+        tag.push_picture(pic);
     }
     if let Some(text) = lyrics_clean {
         // Vorbis / MP4 use `Lyrics`; ID3v2 maps `UnsyncLyrics` to the standard USLT frame.
@@ -275,6 +296,25 @@ pub fn write_tags(
         .map_err(|e| format!("写入标签失败: {e}"))
 }
 
+/// Extract the textual comment from a tag.  Besides the standard `COMMENT`
+/// key, some writers (e.g. ffmpeg) store it as a user text frame such as
+/// TXXX:comment; inspect all items whose key mentions "comment".
+pub fn tag_comment_text(tag: &Tag) -> Option<String> {
+    if let Some(c) = tag.get_string(ItemKey::Comment) {
+        if !c.trim().is_empty() { return Some(c.trim().to_string()); }
+    }
+    for item in tag.items() {
+        let key_dbg = format!("{:?}", item.key()).to_ascii_lowercase();
+        if key_dbg.contains("comment") || key_dbg.contains("description") {
+            if let Some(text) = item.value().text() {
+                let s = text.to_string();
+                if !s.trim().is_empty() { return Some(s.trim().to_string()); }
+            }
+        }
+    }
+    None
+}
+
 /// Re-read the finished file and verify that the tags/cover/lyrics meet the
 /// download standards before the file is published.
 pub fn verify_tags(
@@ -283,14 +323,17 @@ pub fn verify_tags(
     expect_cover: bool,
     expect_lyrics: bool,
     cover_max_side: u32,
+    expected_comment: Option<&str>,
 ) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
-    // Nothing was expected to be written (metadata off + no embedded lyrics).
-    if expected_title.is_empty() && !expect_cover && !expect_lyrics {
+    let want_comment = expected_comment.map(sanitize_meta_text).filter(|s| !s.is_empty());
+    // Nothing was expected to be written (metadata off + no lyrics/comment).
+    let any_expected = !expected_title.is_empty() || expect_cover || expect_lyrics || want_comment.is_some();
+    if !any_expected {
         return Ok(());
     }
     // MP3 must carry a standard ID3v2.3 tag (UTF-16) at the start of the file.
@@ -336,6 +379,12 @@ pub fn verify_tags(
             return Err("专辑标签为空".into());
         }
     }
+    if let Some(want) = want_comment {
+        let got = tag_comment_text(tag).unwrap_or_default();
+        if got != want {
+            return Err(format!("备注标签校验失败（期望“{want}”，实际“{got}”）"));
+        }
+    }
     if expect_cover {
         let pics = tag.pictures();
         let front = pics
@@ -365,6 +414,58 @@ pub fn verify_tags(
         }
     }
     Ok(())
+}
+
+/// Read the textual comment of a file (all tags searched).
+pub fn read_comment(path: &Path) -> Result<String, String> {
+    let tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频失败: {e}"))?;
+    for tag in tagged.tags() {
+        if let Some(c) = tag_comment_text(tag) {
+            return Ok(c);
+        }
+    }
+    Ok(String::new())
+}
+
+/// Extracted tags used when preserving metadata across format conversion.
+pub struct ExtractedTags {
+    pub meta: SongMeta,
+    pub comment: Option<String>,
+    pub cover: Option<Vec<u8>>,
+    pub lyrics: Option<String>,
+}
+
+pub fn read_tags(path: &Path) -> Result<ExtractedTags, String> {
+    let tagged = lofty::read_from_path(path).map_err(|e| format!("读取音频标签失败: {e}"))?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let mut meta = SongMeta {
+        title: String::new(), artist: String::new(), album: String::new(),
+        year: None, track: None, disc: None,
+    };
+    let mut comment = None;
+    let mut cover = None;
+    let mut lyrics = None;
+    if let Some(tag) = tag {
+        meta.title = tag.title().map(|c| c.to_string()).unwrap_or_default();
+        meta.artist = tag.artist().map(|c| c.to_string()).unwrap_or_default();
+        meta.album = tag.album().map(|c| c.to_string()).unwrap_or_default();
+        meta.year = tag.get_string(ItemKey::RecordingDate)
+            .or_else(|| tag.get_string(ItemKey::Year))
+            .and_then(|s| s.get(0..4))
+            .and_then(|s| s.parse::<u32>().ok());
+        meta.track = tag.track();
+        meta.disc = tag.disk();
+        comment = tag_comment_text(tag);
+        lyrics = tag.get_string(ItemKey::UnsyncLyrics)
+            .or_else(|| tag.get_string(ItemKey::Lyrics))
+            .map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
+        let pics = tag.pictures();
+        let pic = pics.iter().find(|p| p.pic_type() == PictureType::CoverFront).or_else(|| pics.first());
+        if let Some(pic) = pic {
+            cover = Some(pic.data().to_vec());
+        }
+    }
+    Ok(ExtractedTags { meta, comment, cover, lyrics })
 }
 
 #[cfg(test)]
@@ -450,7 +551,7 @@ mod tests {
                 year: Some(2003), track: Some(3), disc: Some(1),
             };
             write_tags(&path, &meta, Some(&cover), Some(lyrics), true).unwrap();
-            verify_tags(&path, &meta.title, true, true, COVER_MAX_SIDE).unwrap();
+            verify_tags(&path, &meta.title, true, true, COVER_MAX_SIDE, None).unwrap();
             {
                 let tagged = lofty::read_from_path(&path).unwrap();
                 let tag = tagged.primary_tag().unwrap();
@@ -463,10 +564,10 @@ mod tests {
             }
             // Metadata disabled: all tags stripped, only sanitised lyrics remain.
             write_tags(&path, &meta, None, Some(lyrics), false).unwrap();
-            verify_tags(&path, "", false, true, COVER_MAX_SIDE).unwrap();
+            verify_tags(&path, "", false, true, COVER_MAX_SIDE, None).unwrap();
             // Metadata and embedded lyrics both disabled → tag-free file is valid.
             write_tags(&path, &meta, None, None, false).unwrap();
-            verify_tags(&path, "", false, false, COVER_MAX_SIDE).unwrap();
+            verify_tags(&path, "", false, false, COVER_MAX_SIDE, None).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -494,8 +595,8 @@ mod tests {
         big.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
         let meta = SongMeta { title: "HQ".into(), artist: "A".into(), album: "B".into(), year: None, track: None, disc: None };
         write_tags(&path, &meta, Some(&jpg), None, true).unwrap();
-        verify_tags(&path, "HQ", true, false, HQ_COVER_MAX_SIDE).unwrap();
-        assert!(verify_tags(&path, "HQ", true, false, COVER_MAX_SIDE).is_err());
+        verify_tags(&path, "HQ", true, false, HQ_COVER_MAX_SIDE, None).unwrap();
+        assert!(verify_tags(&path, "HQ", true, false, COVER_MAX_SIDE, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -45,6 +45,11 @@ const state = {
   loginTab: 'netease',
   loginTimer: null,
   downloadQueue: [],
+  taskTab: 'download',
+  fullscreen: false,
+  viewScroll: {},
+  convert: { files: [], mode: 'convert', results: [], history: [], busy: false, remaining: 0, nextId: 1 },
+  playQuality: { ne: '', qq: '' },
   openTaskActions: '',
   taskHoldRender: false,
   taskRenderPending: false,
@@ -129,13 +134,24 @@ async function confirmCloseApp() {
     toast(String(e), 'err');
   }
 }
+function updateFullscreenIcons(fs) {
+  state.fullscreen = !!fs;
+  const label = state.fullscreen ? tr('退出全屏') : tr('全屏');
+  for (const [btnId, iconId] of [['playFullscreenBtn', 'playFullscreenIcon'], ['coverFlowFullscreenBtn', 'coverFlowFullscreenIcon']]) {
+    const btn = $(btnId), icon = $(iconId);
+    if (btn) { btn.title = label; btn.setAttribute('aria-label', label); }
+    if (icon) { icon.dataset.icon = state.fullscreen ? 'minimize' : 'maximize'; setMorphIcon(icon, state.fullscreen ? 'minimize' : 'maximize'); }
+  }
+}
 async function toggleFullscreen() {
   try {
-    await invoke('toggle_fullscreen');
+    const fs = await invoke('toggle_fullscreen');
+    updateFullscreenIcons(typeof fs === 'boolean' ? fs : !state.fullscreen);
   } catch (e) {
     toast(tr('全屏切换失败：{err}', { err: e }), 'err');
   }
 }
+async function toggleFullscreenFromPlay() { return toggleFullscreen(); }
 
 function fmtDuration(sec) {
   if (!sec) return '';
@@ -217,7 +233,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.48');
+  const display = formatAppVersion(v || '1.0.49');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -258,7 +274,7 @@ function viewMetaFor(view) {
   switch (view) {
     case 'search': return [tr('搜索下载'), tr('搜索歌曲或粘贴歌曲链接，按设置中的音质下载')];
     case 'library': return [tr('我的音乐'), tr('我喜欢的音乐与我的歌单')];
-    case 'downloads': return [tr('下载'), tr('实时显示下载进度与已下载歌曲')];
+    case 'downloads': return [tr('任务'), tr('下载、转码与补全任务')];
     case 'account': return [tr('账号'), tr('网易云音乐与 QQ 音乐账号信息')];
     case 'settings': return [tr('设置'), tr('配置下载音质、标准输出、全局歌词与保存目录')];
     default: return [tr('发现'), tr('网易云音乐与 QQ 音乐推荐内容')];
@@ -341,7 +357,7 @@ function applyLanguage(lang, opts = {}) {
   if (state.view === 'home') loadHomeContent(false);
   else if (state.view === 'search') refreshSearchTexts();
   else if (state.view === 'library') { loadLibrary(false); reRenderOpenPlaylistTracks(); }
-  else if (state.view === 'downloads') renderTasks();
+  else if (state.view === 'downloads') { renderTasks(); if (state.taskTab === 'convert' || state.taskTab === 'repair') renderConvertPage(); }
   else if (state.view === 'account') renderAccountView();
   else if (state.view === 'settings') renderSettings();
   if (!$('playQueuePanel').classList.contains('hidden')) renderPlayQueue();
@@ -1154,6 +1170,9 @@ async function doLogout() {
 
 // ==================== Views ====================
 function switchView(view) {
+  const main = document.querySelector('.main');
+  const prevView = state.view;
+  if (main && prevView && prevView !== view) state.viewScroll[prevView] = main.scrollTop || 0;
   state.view = view;
   if (view !== 'account') qqStopPoll();
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
@@ -1161,11 +1180,19 @@ function switchView(view) {
   const [metaTitle, metaSub] = viewMetaFor(view);
   $('viewTitle').textContent = metaTitle;
   $('viewSub').textContent = metaSub;
+  // Each top-level page keeps its own main-container scroll position; a page
+  // never inherits a deep scroll position from a previously viewed page (which
+  // made lists appear to jump straight to the bottom).
+  const targetScroll = (prevView === view) ? (state.viewScroll[view] || 0) : (state.viewScroll[view] || 0);
+  if (main) main.scrollTop = targetScroll;
   if (view === 'home') loadHomeContent(false);
   if (view === 'library') loadLibrary(false);
   if (view === 'account') { renderAccountView(); qqRefresh(); }
   if (view === 'settings') renderSettings();
-  if (view === 'downloads') renderTasks();
+  if (view === 'downloads') {
+    renderTasks();
+    if (state.taskTab === 'convert' || state.taskTab === 'repair') renderConvertPage();
+  }
 }
 
 async function loadDaily(force = false) { return loadHomeContent(force); }
@@ -1228,13 +1255,13 @@ function renderLibraryData(data) {
     const created = data.lists.filter(p => !p.subscribed);
     const collected = data.lists.filter(p => !!p.subscribed);
     cards.className = 'playlist-groups';
-    cards.innerHTML = `<section class="playlist-group">
-        <div class="playlist-group-title">${esc(tr('创建的歌单'))}<span>${created.length}</span></div>
-        ${created.length ? `<div class="playlist-grid">${created.map(playlistCardHtml).join('')}</div>` : `<div class="playlist-group-empty">${esc(tr('暂无歌单'))}</div>`}
-      </section>
-      <section class="playlist-group">
+    cards.innerHTML = `<section class="playlist-group" data-group="collected">
         <div class="playlist-group-title">${esc(tr('收藏的歌单'))}<span>${collected.length}</span></div>
         ${collected.length ? `<div class="playlist-grid">${collected.map(playlistCardHtml).join('')}</div>` : `<div class="playlist-group-empty">${esc(tr('暂无收藏歌单'))}</div>`}
+      </section>
+      <section class="playlist-group" data-group="created">
+        <div class="playlist-group-title">${esc(tr('创建的歌单'))}<span>${created.length}</span></div>
+        ${created.length ? `<div class="playlist-grid">${created.map(playlistCardHtml).join('')}</div>` : `<div class="playlist-group-empty">${esc(tr('暂无歌单'))}</div>`}
       </section>`;
     setupLazyCovers(cards);
   } else {
@@ -1769,6 +1796,18 @@ function persistDownloadHistory() {
     localStorage.setItem(DOWNLOAD_HISTORY_KEY, JSON.stringify(done));
   } catch (_) {}
 }
+const CONVERT_HISTORY_KEY = 'musichub.convertHistory.v1';
+function loadConvertHistory() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CONVERT_HISTORY_KEY) || '[]');
+    if (Array.isArray(raw)) {
+      state.convert.history = raw.filter(h => h && h.id && h.name && (h.type === 'convert' || h.type === 'repair')).slice(0, 300);
+    }
+  } catch (_) { state.convert.history = []; }
+}
+function persistConvertHistory() {
+  try { localStorage.setItem(CONVERT_HISTORY_KEY, JSON.stringify((state.convert.history || []).slice(0, 300))); } catch (_) {}
+}
 function findDoneTask(source, songId, mid) {
   if (source === 'qq') return state.tasks.find(t => t.status === 'done' && t.source === 'qq' && !!t.mid && t.mid === mid);
   return state.tasks.find(t => t.status === 'done' && t.source !== 'qq' && Number(t.songId) === Number(songId) && Number(songId) > 0);
@@ -1832,17 +1871,30 @@ function activeDownloadCount() {
 function renderDownloadNav() {
   const nav = $('navDownloads'), text = $('navDownloadsText'), icon = $('navDownloadsIcon');
   if (!nav || !text) return;
-  const n = activeDownloadCount();
-  const busy = n > 0;
-  nav.classList.toggle('is-downloading', busy);
-  if (busy) {
-    text.textContent = tr('剩余 {n} 首', { n });
-    nav.title = tr('正在下载 {n} 首歌曲', { n });
-    if (icon) { icon.dataset.icon = 'loader-circle'; setMorphIcon(icon, 'loader-circle', false); }
+  const dCount = activeDownloadCount();
+  const cBusy = state.convert && state.convert.busy ? state.convert.mode : '';
+  const cCount = cBusy === 'convert' ? Math.max(1, Number(state.convert.remaining) || 0) : 0;
+  const rCount = cBusy === 'repair' ? Math.max(1, Number(state.convert.remaining) || 0) : 0;
+  const total = dCount + cCount + rCount;
+  const kinds = (dCount > 0 ? 1 : 0) + (cCount > 0 ? 1 : 0) + (rCount > 0 ? 1 : 0);
+  nav.classList.toggle('is-downloading', dCount > 0);
+  nav.classList.toggle('is-converting', (cCount + rCount) > 0);
+  if (total > 0) {
+    if (kinds === 1) text.textContent = tr('剩余 {n} 首', { n: dCount || cCount || rCount });
+    else text.textContent = tr('剩余 {d}/{c}/{r}', { d: dCount, c: cCount, r: rCount });
+    const parts = [];
+    if (dCount) parts.push(tr('下载 {n} 首', { n: dCount }));
+    if (cCount) parts.push(tr('转码 {n} 项', { n: cCount }));
+    if (rCount) parts.push(tr('补全 {n} 项', { n: rCount }));
+    nav.title = parts.join(' · ');
+    if (icon) {
+      if (cCount + rCount > 0) { icon.dataset.icon = 'save'; setMorphIcon(icon, 'save', false); }
+      else { icon.dataset.icon = 'loader-circle'; setMorphIcon(icon, 'loader-circle', false); }
+    }
   } else {
-    text.textContent = tr('下载');
-    nav.title = tr('下载');
-    if (icon) { icon.dataset.icon = 'download'; setMorphIcon(icon, 'download', false); }
+    text.textContent = tr('任务');
+    nav.title = tr('任务');
+    if (icon) { icon.dataset.icon = 'save'; setMorphIcon(icon, 'save', false); }
   }
 }
 function runningTaskCount() { return state.tasks.filter(t => t.status === 'running').length; }
@@ -1914,6 +1966,7 @@ async function enqueueSingleDownload(song, opts = {}) {
   if (pending) {
     toast(tr('该歌曲已经下载过，请在「下载」中确认是否再次下载'));
     switchView('downloads');
+    switchTaskTab('download');
     return { ok: false, pendingConfirm: true };
   }
   const t = enqueueSongTask(song, { batchId: '', number: null });
@@ -1921,6 +1974,7 @@ async function enqueueSingleDownload(song, opts = {}) {
   if (t.status === 'confirm') {
     toast(tr('《{name}》已经下载过，请在「下载」中确认是否再次下载', { name: t.title }));
     switchView('downloads');
+    switchTaskTab('download');
   } else {
     toast(tr('开始下载：{name}', { name: t.title }));
   }
@@ -1977,26 +2031,43 @@ function retryTask(key) {
   renderTasks();
   pumpDownloadQueue();
 }
-function removeTask(key) {
+async function deleteTaskFileIfNeeded(task) {
+  if (!(state.settings && state.settings.delete_file_on_record_remove !== false)) return true;
+  if (!task || !task.path) return true;
+  try { await invoke('delete_download_file', { path: task.path }); return true; }
+  catch (e) { toast(tr('删除歌曲文件失败：{err}', { err: String(e) }), 'err'); return false; }
+}
+async function removeTask(key) {
   const task = state.tasks.find(t => t.key === key);
   if (!task || task.status !== 'done') return;
+  const delFile = !!(state.settings && state.settings.delete_file_on_record_remove !== false && task.path);
+  if (!(await deleteTaskFileIfNeeded(task))) return;
   dropTask(task);
   if (state.openTaskActions === key) state.openTaskActions = '';
   persistDownloadHistory();
   renderTasks();
-  toast(tr('已从下载列表移除：{name}', { name: task.title }));
+  toast(delFile ? tr('已删除记录与歌曲文件：{name}', { name: task.title }) : tr('已从下载列表移除：{name}', { name: task.title }));
 }
-async function clearAllTasks() {
-  if (!state.tasks.length) return;
-  const active = state.tasks.filter(t => t.status === 'running' || t.status === 'queued' || t.status === 'confirm').length;
-  if (active) {
-    const ok = await askConfirm(tr('有 {n} 个下载中或待确认的任务，全部清空将取消这些下载并移除所有记录，确定继续吗？', { n: active }), tr('全部清空'));
+function switchTaskTab(tab) {
+  state.taskTab = ['download', 'convert', 'repair', 'done'].includes(tab) ? tab : 'download';
+  if (state.taskTab === 'convert' || state.taskTab === 'repair') state.convert.mode = state.taskTab;
+  state.openTaskActions = '';
+  renderTasks();
+  if (state.taskTab === 'convert' || state.taskTab === 'repair') renderConvertPage();
+}
+async function clearActiveTasks() {
+  const active = state.tasks.filter(t => t.status !== 'done');
+  if (!active.length) return;
+  const pending = active.filter(t => t.status === 'running' || t.status === 'queued' || t.status === 'confirm').length;
+  if (pending) {
+    const ok = await askConfirm(tr('有 {n} 个下载中或待确认的任务，清空后将取消这些下载并移除记录，确定继续吗？', { n: pending }), tr('清空下载中'));
     if (!ok) return;
   }
   state.downloadQueue = [];
   if (state.confirmGroup) state.confirmGroup = null;
+  const keepDone = state.tasks.filter(t => t.status === 'done');
   const keepRunning = [];
-  for (const t of state.tasks) {
+  for (const t of active) {
     if (t.status === 'running') {
       t.cancelRequested = true; t.retryMsg = tr('正在取消…'); t.speed = 0; t.eta = 0;
       keepRunning.push(t);
@@ -2005,11 +2076,51 @@ async function clearAllTasks() {
       resolveTask(t, { ok: false, cancelled: true });
     }
   }
-  state.tasks = keepRunning;
+  state.tasks = keepDone.concat(keepRunning);
   state.openTaskActions = '';
-  persistDownloadHistory();
   renderTasks();
   renderDownloadNav();
+}
+async function clearCompletedTasks() {
+  const done = state.tasks.filter(t => t.status === 'done');
+  const hist = state.convert.history || [];
+  if (!done.length && !hist.length) return;
+  const delFile = !(state.settings && state.settings.delete_file_on_record_remove === false);
+  const hasDownloadFiles = done.some(t => !!t.path);
+  if (done.length && delFile && hasDownloadFiles) {
+    const ok = await askConfirm(tr('将清空 {n} 条已完成任务记录，其中已下载歌曲会同时删除对应歌曲文件，确定继续吗？', { n: done.length + hist.length }), tr('清空已完成'));
+    if (!ok) return;
+  }
+  let removed = 0, failed = 0;
+  for (const t of done) {
+    if (delFile && t.path) {
+      try { await invoke('delete_download_file', { path: t.path }); }
+      catch (_) { failed++; continue; }
+    }
+    dropTask(t);
+    removed++;
+  }
+  if (hist.length) {
+    const n = hist.length;
+    state.convert.history = [];
+    persistConvertHistory();
+    removed += n;
+  }
+  if (state.openTaskActions) state.openTaskActions = '';
+  persistDownloadHistory();
+  renderTasks();
+  if (failed) toast(tr('已清空 {ok} 条，{failed} 条因文件删除失败已保留', { ok: removed, failed }), 'err');
+  else toast(tr('已清空已完成任务'));
+}
+function removeConvertHistory(id) {
+  state.convert.history = (state.convert.history || []).filter(h => String(h.id) !== String(id));
+  persistConvertHistory();
+  renderTasks();
+}
+async function clearCurrentTaskTab() {
+  if (state.taskTab === 'done') return clearCompletedTasks();
+  if (state.taskTab === 'download') return clearActiveTasks();
+  return undefined;
 }
 function onTaskCardClick(event, key) {
   if (event && event.target && event.target.closest && event.target.closest('button')) return;
@@ -2081,7 +2192,7 @@ function renderDoneTaskCard(t) {
   return `<div class="task-card done${open ? ' actions-open' : ''}" data-task-key="${esc(t.key)}" onclick="onTaskCardClick(event,'${esc(t.key)}')">
     <div class="task-row">
       <div class="task-main">
-        <div class="task-title"><span class="task-title-text">${esc(t.title)}</span>${t.artist ? `<span class="task-artist">${esc(t.artist)}</span>` : ''}</div>
+        <div class="task-title"><span class="task-title-text">${esc(t.title)}</span><span class="task-type-badge download"><morph-icon data-icon="download" data-size="11" data-stroke="2"></morph-icon><span>${esc(tr('下载'))}</span></span>${t.artist ? `<span class="task-artist">${esc(t.artist)}</span>` : ''}</div>
         <div class="task-msg">${esc(msg)}</div>
         <div class="task-path">${t.path ? `<span class="task-path-text">${esc(t.path)}</span>` : ''}${openBtn}${when ? `<span class="task-when">${esc(when)}</span>` : ''}</div>
       </div>
@@ -2105,7 +2216,7 @@ function scheduleRenderTasks() {
   }, 90);
 }
 function renderTasks() {
-  const activeEl = $('downloadActiveList'), doneEl = $('downloadDoneList');
+  const activeEl = $('downloadActiveList'), doneEl = $('completedTaskList');
   if (!activeEl || !doneEl) return;
   if (state.openTaskActions && !state.tasks.some(t => t.key === state.openTaskActions)) state.openTaskActions = '';
   const active = state.tasks.filter(t => t.status !== 'done').sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -2121,18 +2232,507 @@ function renderTasks() {
     if (queued) parts.push(tr('排队 {n} 首', { n: queued }));
     if (confirming) parts.push(tr('待确认 {n} 首', { n: confirming }));
     if (failed) parts.push(tr('失败 {n} 首', { n: failed }));
-    if (done.length) parts.push(tr('已下载 {n} 首', { n: done.length }));
     sub.textContent = parts.length ? parts.join(' · ') : tr('实时显示下载进度');
   }
-  const ac = $('downloadActiveCount'); if (ac) ac.textContent = String(active.length);
-  const dc = $('downloadDoneCount'); if (dc) dc.textContent = String(done.length);
+  const tc = $('taskDownloadCount'); if (tc) tc.textContent = String(active.length);
+  const completedTotal = done.length + (state.convert.history || []).length;
+  const dc = $('taskDoneCount'); if (dc) dc.textContent = String(completedTotal);
   if (active.length) { activeEl.className = 'task-list'; activeEl.innerHTML = active.map(renderActiveTaskCard).join(''); }
   else { activeEl.className = 'task-list empty-state'; activeEl.textContent = tr('暂无下载任务'); }
-  if (done.length) { doneEl.className = 'task-list'; doneEl.innerHTML = done.map(renderDoneTaskCard).join(''); }
-  else { doneEl.className = 'task-list empty-state'; doneEl.textContent = tr('暂无已下载歌曲'); }
-  initMorphIcons(activeEl); initMorphIcons(doneEl);
-  const clearBtn = $('clearAllTasksBtn'); if (clearBtn) clearBtn.disabled = !state.tasks.length;
+  initMorphIcons(activeEl);
+  renderCompletedTasks();
+  const tab = state.taskTab || 'download';
+  document.querySelectorAll('#taskTabs .task-tab').forEach(b => b.classList.toggle('active', b.dataset.taskTab === tab));
+  const paneDownload = $('tasksPane-download'), paneDone = $('tasksPane-done'), paneTools = $('tasksPane-tools');
+  if (paneDownload) paneDownload.classList.toggle('hidden', tab !== 'download');
+  if (paneDone) paneDone.classList.toggle('hidden', tab !== 'done');
+  if (paneTools) paneTools.classList.toggle('hidden', !(tab === 'convert' || tab === 'repair'));
+  const clearBtn = $('clearTasksBtn'); const clearTxt = $('clearTasksBtnText');
+  const showClear = tab === 'download' || tab === 'done';
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', !showClear);
+    clearBtn.disabled = tab === 'done' ? completedTotal === 0 : active.length === 0;
+  }
+  if (clearTxt) clearTxt.textContent = tab === 'done' ? tr('清空已完成') : tr('清空下载中');
   renderDownloadNav();
+  if (tab === 'convert' || tab === 'repair') renderConvertRunState();
+}
+function renderConvertHistoryCard(h) {
+  const folder = h.path ? String(h.path).replace(/[\\/][^\\/]*$/, '') : '';
+  const openBtn = folder ? `<button type="button" class="task-link" onclick="event.stopPropagation();openFolderPath(this.dataset.folder)" data-folder="${esc(folder)}">${tr('打开文件夹')}</button>` : '';
+  const when = fmtDateTime(h.completedAt);
+  const isRepair = h.type === 'repair';
+  const label = isRepair ? tr('补全') : tr('转码');
+  const icon = isRepair ? 'file-audio' : 'wrench';
+  return `<div class="task-card done" data-history-id="${esc(h.id)}">
+    <div class="task-row">
+      <div class="task-main">
+        <div class="task-title"><span class="task-title-text">${esc(h.name || '')}</span><span class="task-type-badge ${isRepair ? 'repair' : 'convert'}"><morph-icon data-icon="${icon}" data-size="11" data-stroke="2"></morph-icon><span>${esc(label)}</span></span></div>
+        <div class="task-msg">${esc(h.detail || '')}</div>
+        <div class="task-path">${h.path ? `<span class="task-path-text">${esc(h.path)}</span>` : ''}${openBtn}${when ? `<span class="task-when">${esc(when)}</span>` : ''}</div>
+      </div>
+      <div class="task-right">
+        <span class="task-done-badge">${TASK_ICONS.check}<span>${esc(tr('已完成'))}</span></span>
+        <span class="task-actions">
+          <button type="button" class="task-action-btn task-trash-btn" onclick="event.stopPropagation();removeConvertHistory('${esc(h.id)}')" title="${esc(tr('移除'))}" aria-label="${esc(tr('移除'))}">${TASK_ICONS.trash}</button>
+        </span>
+      </div>
+    </div>
+  </div>`;
+}
+function renderCompletedTasks() {
+  const el = $('completedTaskList');
+  if (!el) return;
+  const done = state.tasks.filter(t => t.status === 'done').sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+  const hist = (state.convert.history || []).slice().sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+  if (!done.length && !hist.length) {
+    el.className = 'task-list empty-state';
+    el.textContent = tr('暂无已完成任务');
+    return;
+  }
+  const items = [];
+  for (const t of done) items.push({ ts: t.completedAt || 0, html: renderDoneTaskCard(t) });
+  for (const h of hist) items.push({ ts: h.completedAt || 0, html: renderConvertHistoryCard(h) });
+  items.sort((a, b) => b.ts - a.ts);
+  el.className = 'task-list';
+  el.innerHTML = items.map(x => x.html).join('');
+  initMorphIcons(el);
+}
+
+// ==================== Convert & Repair ====================
+const CONVERT_FORMAT_VALUES = ['mp3', 'flac', 'm4a', 'ogg', 'wav'];
+const CONVERT_SR_VALUES = ['source', '32000', '44100', '48000', '96000', '192000'];
+const CONVERT_BR_VALUES = ['source', '128', '160', '192', '256', '320'];
+const CONVERT_CH_VALUES = ['original', 'stereo', 'mono'];
+const REPAIR_QUALITY_VALUES = ['default', 'standard', 'exhigh', 'lossless', 'hires', 'jyeffect', 'sky', 'jymaster', 'dolby'];
+
+function convertBaseName(p) { return String(p || '').split(/[\\/]/).pop() || String(p || ''); }
+
+function convertAudioSummary(info) {
+  if (!info) return '';
+  const bits = [];
+  if (info.container) bits.push(info.container);
+  if (info.codec) bits.push(info.codec);
+  if (info.sample_rate) bits.push(`${info.sample_rate} Hz`);
+  if (info.channels) bits.push(`${info.channels} ${tr('声道')}`);
+  if (info.bitrate_kbps) bits.push(`${info.bitrate_kbps} kbps`);
+  bits.push(info.lossless ? tr('无损') : tr('有损'));
+  if (info.comment) bits.push(tr('备注：{comment}', { comment: String(info.comment).slice(0, 40) }));
+  return bits.join(' · ');
+}
+
+function renderConvertFileList() {
+  const el = $('convertFileList');
+  if (!el) return;
+  const files = state.convert.files || [];
+  if (!files.length) {
+    el.className = 'convert-file-list empty-state';
+    el.textContent = tr('尚未导入音频文件');
+    return;
+  }
+  el.className = 'convert-file-list';
+  el.innerHTML = files.map(f => {
+    let meta = '';
+    if (f.status === 'probing') meta = tr('正在解析音频信息…');
+    else if (f.status === 'error' && !f.info) meta = tr('无法读取：{err}', { err: f.error || '' });
+    else if (f.info) meta = convertAudioSummary(f.info);
+    let badge = '';
+    const id = f.info && f.info.netease_id;
+    if (f.status === 'done') badge = `<span class="convert-file-id ok">${esc(tr('已处理'))}</span>`;
+    else if (f.status === 'failed') badge = `<span class="convert-file-id">${esc(tr('失败'))}</span>`;
+    else if (f.status === 'working') badge = `<span class="convert-file-id">${esc(tr('处理中…'))}</span>`;
+    else badge = `<span class="convert-file-id${id ? ' ok' : ''}">${esc(id ? tr('歌曲 ID：{id}', { id }) : tr('无网易云 ID'))}</span>`;
+    return `<div class="convert-file-row" data-file-id="${f.id}">
+      <div class="convert-file-main">
+        <div class="convert-file-name">${esc(f.name)}${badge}</div>
+        <div class="convert-file-meta">${esc(meta)}</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm convert-file-remove" onclick="convertRemoveFile(${f.id})" title="${esc(tr('移除'))}" aria-label="${esc(tr('移除'))}" ${state.convert.busy ? 'disabled' : ''}><morph-icon data-icon="x" data-size="14" data-stroke="2"></morph-icon></button>
+    </div>`;
+  }).join('');
+  initMorphIcons(el);
+}
+
+function renderConvertResults() {
+  const el = $('convertResults');
+  if (!el) return;
+  const results = state.convert.results || [];
+  if (!results.length) { el.innerHTML = ''; return; }
+  el.innerHTML = results.map(r => {
+    const cls = r.status === 'ok' ? 'ok' : r.status === 'err' ? 'err' : 'running';
+    return `<div class="convert-result-row ${cls}"><div style="min-width:0;flex:1">
+      <div class="convert-result-name">${esc(r.name)}</div>
+      <div class="convert-result-detail">${esc(r.detail || '')}</div>
+    </div></div>`;
+  }).join('');
+}
+
+function convertQuickMetaDeps() {
+  const meta = $('cvMetaWrite'); const hq = $('cvHqCover');
+  if (meta && hq) hq.disabled = !meta.checked;
+}
+
+const MIRROR_CONTROL_MAP = {
+  setMetadataWrite: { key: 'metadata_write', kind: 'chk' }, setRepairMetaWrite: { key: 'metadata_write', kind: 'chk' }, cvMetaWrite: { key: 'metadata_write', kind: 'chk' },
+  setHqCover: { key: 'hq_cover', kind: 'chk' }, setRepairHqCover: { key: 'hq_cover', kind: 'chk' }, cvHqCover: { key: 'hq_cover', kind: 'chk' },
+  setLyricsSidecar: { key: 'lyrics_sidecar', kind: 'chk' }, setRepairLyricsSidecar: { key: 'lyrics_sidecar', kind: 'chk' }, cvLyricsSidecar: { key: 'lyrics_sidecar', kind: 'chk' },
+  setLyricsEmbed: { key: 'lyrics_embed', kind: 'chk' }, setRepairLyricsEmbed: { key: 'lyrics_embed', kind: 'chk' }, cvLyricsEmbed: { key: 'lyrics_embed', kind: 'chk' },
+  setLyricsTranslation: { key: 'lyrics_translation', kind: 'val' }, setRepairLyricsTranslation: { key: 'lyrics_translation', kind: 'val' }, cvLyricsTranslation: { key: 'lyrics_translation', kind: 'val' },
+};
+function syncMetadataLyricsMirrors(s) {
+  s = s || state.settings || {};
+  const pairs = [
+    ['metadata_write', s.metadata_write !== false, 'chk', ['setMetadataWrite', 'setRepairMetaWrite', 'cvMetaWrite']],
+    ['hq_cover', s.hq_cover === true, 'chk', ['setHqCover', 'setRepairHqCover', 'cvHqCover']],
+    ['lyrics_sidecar', s.lyrics_sidecar !== false, 'chk', ['setLyricsSidecar', 'setRepairLyricsSidecar', 'cvLyricsSidecar']],
+    ['lyrics_embed', s.lyrics_embed === true, 'chk', ['setLyricsEmbed', 'setRepairLyricsEmbed', 'cvLyricsEmbed']],
+    ['lyrics_translation', ['classic', 'standard', 'none'].includes(s.lyrics_translation) ? s.lyrics_translation : 'none', 'val', ['setLyricsTranslation', 'setRepairLyricsTranslation', 'cvLyricsTranslation']],
+  ];
+  for (const [, v, kind, ids] of pairs) {
+    for (const id of ids) {
+      const el = $(id); if (!el) continue;
+      if (kind === 'chk') el.checked = !!v; else el.value = v;
+    }
+  }
+  convertQuickMetaDeps();
+  syncSettingsDependencies();
+}
+function handleMirrorControlChange(sourceId) {
+  const info = MIRROR_CONTROL_MAP[sourceId];
+  if (!info) return false;
+  const el = $(sourceId); if (!el) return false;
+  const v = info.kind === 'chk' ? !!el.checked : el.value;
+  const s = state.settings || (state.settings = {});
+  s[info.key] = v;
+  syncMetadataLyricsMirrors(s);
+  autoSaveSettings(true);
+  return true;
+}
+function syncOutputDirControls(dir) {
+  const v = String(dir || '');
+  for (const id of ['setConvertOutputDir', 'cvOutputDir']) {
+    const el = $(id); if (el) el.value = v;
+  }
+}
+async function pickConvertOutputDir() {
+  const cur = (state.settings && state.settings.convert_output_dir) || '';
+  try {
+    const dir = await invoke('pick_folder', { defaultPath: cur || null, title: tr('选择输出文件夹') });
+    if (!dir) return;
+    state.settings = state.settings || {};
+    state.settings.convert_output_dir = dir;
+    syncOutputDirControls(dir);
+    await autoSaveSettings(true);
+  } catch (e) { toast(String(e), 'err'); }
+}
+function clearConvertOutputDir() {
+  state.settings = state.settings || {};
+  state.settings.convert_output_dir = '';
+  syncOutputDirControls('');
+  autoSaveSettings(true);
+}
+function syncConvertQuickSettings() {
+  if (!$('cvFormat')) return;
+  const s = state.settings || {};
+  const set = (id, v) => { const el = $(id); if (!el) return; if (el.type === 'checkbox') el.checked = !!v; else el.value = v; };
+  const has = (id, v) => { const el = $(id); return el && [...el.options].some(o => o.value === v); };
+  set('cvFormat', CONVERT_FORMAT_VALUES.includes(s.convert_format) ? s.convert_format : 'mp3');
+  set('cvSampleRate', CONVERT_SR_VALUES.includes(s.convert_sample_rate) ? s.convert_sample_rate : 'source');
+  set('cvBitrate', CONVERT_BR_VALUES.includes(s.convert_bitrate) ? s.convert_bitrate : 'source');
+  set('cvChannels', CONVERT_CH_VALUES.includes(s.convert_channels) ? s.convert_channels : 'original');
+  set('cvKeepMetadata', s.convert_keep_metadata !== false);
+  set('cvKeepCover', s.convert_keep_cover !== false);
+  set('cvKeepLyrics', s.convert_keep_lyrics !== false);
+  set('cvRepairQuality', has('cvRepairQuality', s.repair_quality) ? s.repair_quality : 'default');
+  syncMetadataLyricsMirrors(s);
+  syncOutputDirControls(s.convert_output_dir || '');
+  updateConvertConstraints();
+  renderConvertRunState();
+}
+
+function readConvertOptionsFromControls() {
+  const val = (id) => $(id) ? $(id).value : 'source';
+  return {
+    format: val('cvFormat') || 'mp3',
+    sampleRate: val('cvSampleRate') === 'source' ? null : val('cvSampleRate'),
+    bitrate: val('cvBitrate') === 'source' ? null : val('cvBitrate'),
+    channels: val('cvChannels') || 'original',
+    keepMetadata: $('cvKeepMetadata') ? $('cvKeepMetadata').checked : true,
+    keepCover: $('cvKeepCover') ? $('cvKeepCover').checked : true,
+    keepLyrics: $('cvKeepLyrics') ? $('cvKeepLyrics').checked : true,
+  };
+}
+
+function updateConvertConstraints() {
+  const files = state.convert.files || [];
+  const infos = files.map(f => f.info).filter(Boolean);
+  const hasFiles = files.length > 0;
+  const hasInfo = infos.length > 0;
+  const probing = files.some(f => f.status === 'probing');
+  const srs = infos.map(i => Number(i.sample_rate) || 0).filter(v => v > 0);
+  const brs = infos.map(i => Number(i.bitrate_kbps) || 0).filter(v => v > 0);
+  const minSr = srs.length ? Math.min(...srs) : 0;
+  const minBr = brs.length ? Math.min(...brs) : 0;
+  const hasLossy = infos.some(i => !i.lossless);
+  const allLossless = hasInfo && !hasLossy;
+
+  const fmt = $('cvFormat');
+  if (fmt) {
+    [...fmt.options].forEach(o => {
+      const dis = hasFiles && hasInfo && (o.value === 'flac' || o.value === 'wav') && hasLossy;
+      o.disabled = !!dis;
+    });
+    if (fmt.selectedOptions[0] && fmt.selectedOptions[0].disabled) fmt.value = 'mp3';
+  }
+  const chosenFmt = fmt ? fmt.value : 'mp3';
+  const sr = $('cvSampleRate');
+  if (sr) {
+    [...sr.options].forEach(o => {
+      if (o.value === 'source') { o.disabled = false; return; }
+      const v = Number(o.value);
+      let dis = hasInfo && minSr > 0 && v > minSr;
+      if (chosenFmt === 'mp3' && ![32000, 44100, 48000].includes(v)) dis = true;
+      o.disabled = !!dis;
+    });
+    if (sr.selectedOptions[0] && sr.selectedOptions[0].disabled) sr.value = 'source';
+  }
+  const br = $('cvBitrate');
+  if (br) {
+    const noBr = chosenFmt === 'flac' || chosenFmt === 'wav';
+    br.disabled = noBr;
+    [...br.options].forEach(o => {
+      if (o.value === 'source') { o.disabled = false; return; }
+      const v = Number(o.value);
+      o.disabled = hasInfo && minBr > 0 && v > minBr;
+    });
+    if (noBr || (br.selectedOptions[0] && br.selectedOptions[0].disabled)) br.value = 'source';
+  }
+  const hint = $('convertConstraintHint');
+  if (hint) {
+    if (!hasFiles) hint.textContent = tr('请先导入音频文件；转码选项会根据本批音频的最低源质量动态限制。');
+    else if (!hasInfo || probing) hint.textContent = tr('正在解析音频信息…');
+    else if (hasFiles && files.some(f => f.status === 'error' && !f.info)) hint.textContent = tr('部分文件无法读取，将跳过这些文件；其余文件按最低源质量限制选项。');
+    else {
+      const kind = allLossless ? tr('无损') : tr('含压缩音频');
+      hint.textContent = tr('本批最低源质量：{sr} Hz · {br} kbps · {kind}；高于最低源质量的格式 / 采样率 / 比特率已置灰不可选。', {
+        sr: minSr || '—', br: minBr || '—', kind,
+      });
+    }
+  }
+}
+
+function renderConvertRunState() {
+  const busy = state.convert.busy;
+  const btn = $('convertRunBtn');
+  if (btn) btn.disabled = busy;
+  const txt = $('convertRunBtnText');
+  if (txt) txt.textContent = state.convert.mode === 'repair' ? tr('开始补全信息') : tr('开始转码');
+  const icon = $('convertRunIcon');
+  if (icon) {
+    const nextIcon = state.convert.mode === 'repair' ? 'file-audio' : 'wrench';
+    icon.dataset.icon = nextIcon;
+    setMorphIcon(icon, nextIcon, false);
+  }
+  const hint = $('convertRunHint');
+  if (hint) hint.textContent = state.convert.mode === 'repair'
+    ? tr('读取备注中的网易云歌曲 ID，按全新下载音质重新下载并补齐信息')
+    : tr('按所选格式与参数转码输出，不会高于最低源质量');
+}
+
+function setConvertMode(mode, silent = false) {
+  state.convert.mode = mode === 'repair' ? 'repair' : 'convert';
+  if (state.taskTab === 'convert' || state.taskTab === 'repair') state.taskTab = state.convert.mode;
+  const cp = $('convertModePanel-convert'), rp = $('convertModePanel-repair');
+  if (cp) cp.classList.toggle('hidden', state.convert.mode !== 'convert');
+  if (rp) rp.classList.toggle('hidden', state.convert.mode !== 'repair');
+  renderConvertRunState();
+}
+
+function renderConvertPage() {
+  if (!$('cvFormat')) return;
+  syncConvertQuickSettings();
+  setConvertMode(state.convert.mode, true);
+  renderConvertFileList();
+  renderConvertResults();
+  renderConvertRunState();
+}
+
+async function commitQuickSettings() {
+  if (!$('cvFormat')) return;
+  updateConvertConstraints();
+  const s = state.settings || (state.settings = {});
+  const val = (id, fb) => $(id) ? $(id).value : fb;
+  const chk = (id, fb) => $(id) ? $(id).checked : fb;
+  s.convert_format = CONVERT_FORMAT_VALUES.includes(val('cvFormat', 'mp3')) ? val('cvFormat', 'mp3') : 'mp3';
+  s.convert_sample_rate = CONVERT_SR_VALUES.includes(val('cvSampleRate', 'source')) ? val('cvSampleRate', 'source') : 'source';
+  s.convert_bitrate = CONVERT_BR_VALUES.includes(val('cvBitrate', 'source')) ? val('cvBitrate', 'source') : 'source';
+  s.convert_channels = CONVERT_CH_VALUES.includes(val('cvChannels', 'original')) ? val('cvChannels', 'original') : 'original';
+  s.convert_keep_metadata = chk('cvKeepMetadata', true);
+  s.convert_keep_cover = chk('cvKeepCover', true);
+  s.convert_keep_lyrics = chk('cvKeepLyrics', true);
+  s.convert_output_dir = $('cvOutputDir') ? $('cvOutputDir').value.trim() : (s.convert_output_dir || '');
+  s.repair_quality = REPAIR_QUALITY_VALUES.includes(val('cvRepairQuality', 'default')) ? val('cvRepairQuality', 'default') : 'default';
+  s.metadata_write = chk('cvMetaWrite', s.metadata_write !== false);
+  s.hq_cover = chk('cvHqCover', s.hq_cover === true);
+  s.lyrics_sidecar = chk('cvLyricsSidecar', s.lyrics_sidecar !== false);
+  s.lyrics_embed = chk('cvLyricsEmbed', s.lyrics_embed === true);
+  s.lyrics_translation = ['classic', 'standard', 'none'].includes(val('cvLyricsTranslation', 'none')) ? val('cvLyricsTranslation', 'none') : 'none';
+  // Mirror the quick controls into the main Settings page so both places share
+  // one source of truth and collectSettingsFromDom saves the same values.
+  const mirror = (id, v) => { const el = $(id); if (!el) return; if (el.type === 'checkbox') el.checked = !!v; else el.value = v; };
+  mirror('setConvertFormat', s.convert_format);
+  mirror('setConvertSampleRate', s.convert_sample_rate);
+  mirror('setConvertBitrate', s.convert_bitrate);
+  mirror('setConvertChannels', s.convert_channels);
+  mirror('setConvertKeepMetadata', s.convert_keep_metadata);
+  mirror('setConvertKeepCover', s.convert_keep_cover);
+  mirror('setConvertKeepLyrics', s.convert_keep_lyrics);
+  mirror('setConvertOutputDir', s.convert_output_dir);
+  mirror('setRepairQuality', s.repair_quality);
+  syncMetadataLyricsMirrors(s);
+  syncOutputDirControls(s.convert_output_dir);
+  updateConvertConstraints();
+  try { await autoSaveSettings(true); } catch (_) {}
+  renderConvertRunState();
+}
+
+async function convertPickFiles() {
+  if (state.convert.busy) return;
+  try {
+    const paths = await invoke('pick_audio_files', { defaultPath: null, title: tr('选择音频文件') });
+    if (paths && paths.length) convertAddPaths(paths);
+  } catch (e) { toast(String(e), 'err'); }
+}
+async function convertPickFolder() {
+  if (state.convert.busy) return;
+  try {
+    const dir = await invoke('pick_folder', { defaultPath: null, title: tr('选择音频文件夹') });
+    if (!dir) return;
+    const paths = await invoke('scan_audio_folder', { path: dir });
+    if (!paths || !paths.length) { toast(tr('文件夹中没有找到音频文件'), 'err'); return; }
+    convertAddPaths(paths);
+  } catch (e) { toast(String(e), 'err'); }
+}
+function convertAddPaths(paths) {
+  const existing = new Set((state.convert.files || []).map(f => String(f.path).toLowerCase()));
+  const added = [];
+  for (const raw of (paths || [])) {
+    const path = String(raw || '').trim();
+    if (!path || existing.has(path.toLowerCase())) continue;
+    existing.add(path.toLowerCase());
+    const entry = { id: state.convert.nextId++, path, name: convertBaseName(path), status: 'probing', info: null, error: '' };
+    state.convert.files.push(entry);
+    added.push(entry);
+  }
+  if (!added.length) return;
+  renderConvertFileList();
+  updateConvertConstraints();
+  (async () => {
+    for (const entry of added) {
+      if (!state.convert.files.includes(entry)) continue;
+      try {
+        const info = await invoke('probe_audio_file', { path: entry.path });
+        entry.info = info; entry.status = 'ready'; entry.error = '';
+      } catch (e) {
+        entry.status = 'error'; entry.error = String(e);
+      }
+      renderConvertFileList();
+      updateConvertConstraints();
+      renderConvertRunState();
+    }
+  })();
+}
+function convertRemoveFile(id) {
+  if (state.convert.busy) return;
+  state.convert.files = state.convert.files.filter(f => f.id !== id);
+  renderConvertFileList();
+  updateConvertConstraints();
+  renderConvertRunState();
+}
+function convertClearFiles() {
+  if (state.convert.busy) return;
+  state.convert.files = [];
+  state.convert.results = [];
+  const status = $('convertRunStatus'); if (status) status.textContent = '';
+  renderConvertFileList();
+  renderConvertResults();
+  updateConvertConstraints();
+  renderConvertRunState();
+}
+async function runConvertOrRepair() {
+  if (state.convert.busy) return;
+  const files = state.convert.files || [];
+  if (!files.length) { toast(tr('请先导入音频文件'), 'err'); return; }
+  await commitQuickSettings();
+  const mode = state.convert.mode;
+  const targets = files.slice();
+  state.convert.busy = true;
+  state.convert.remaining = targets.length;
+  state.convert.results = [];
+  const statusEl = $('convertRunStatus');
+  if (statusEl) statusEl.textContent = '';
+  renderConvertRunState();
+  renderDownloadNav();
+  let okCount = 0, failCount = 0;
+  for (let i = 0; i < targets.length; i++) {
+    const entry = targets[i];
+    if (!state.convert.files.includes(entry)) continue;
+    state.convert.remaining = targets.length - i;
+    renderDownloadNav();
+    if (entry.status === 'error' || !entry.info) {
+      const errDetail = entry.error || tr('无法读取音频文件');
+      state.convert.results.push({ id: entry.id, name: entry.name, status: 'err', detail: errDetail });
+      failCount++;
+      entry.status = 'failed';
+      renderConvertResults(); renderConvertFileList();
+      continue;
+    }
+    const result = { id: entry.id, name: entry.name, status: 'running', detail: tr('正在处理…') };
+    state.convert.results.push(result);
+    entry.status = 'working';
+    renderConvertResults(); renderConvertFileList();
+    if (statusEl) statusEl.textContent = tr('正在处理 {i}/{n}：{name}', { i: i + 1, n: targets.length, name: entry.name });
+    try {
+      if (mode === 'convert') {
+        const opts = readConvertOptionsFromControls();
+        const res = await invoke('convert_audio_file', { path: entry.path, options: opts });
+        result.status = 'ok';
+        result.path = res.path || '';
+        result.detail = tr('输出：{path}', { path: res.path || '' }) + (res.warning ? ` · ${res.warning}` : '');
+      } else {
+        if (!entry.info.netease_id) throw new Error(tr('歌曲备注中没有有效的网易云歌曲 ID'));
+        const res = await invoke('repair_audio_file', { path: entry.path });
+        result.status = 'ok';
+        result.path = res.path || '';
+        result.detail = tr('已完成全新下载与信息补全：{path}', { path: res.path || '' })
+          + (res.lrc ? tr(' · 歌词文件：{path}', { path: res.lrc }) : '')
+          + (res.warning ? ` · ${res.warning}` : '');
+      }
+      entry.status = 'done';
+      okCount++;
+      const hist = {
+        id: `${Date.now()}-${mode}-${entry.id}-${Math.random().toString(36).slice(2, 6)}`,
+        type: mode, name: entry.name, path: result.path || '', detail: result.detail, completedAt: Date.now(),
+      };
+      state.convert.history.unshift(hist);
+      persistConvertHistory();
+    } catch (e) {
+      result.status = 'err';
+      result.detail = String(e && e.message ? e.message : e);
+      entry.status = 'failed';
+      entry.error = result.detail;
+      failCount++;
+    }
+    renderConvertResults(); renderConvertFileList();
+  }
+  state.convert.busy = false;
+  state.convert.remaining = 0;
+  if (statusEl) statusEl.textContent = tr('处理完成：成功 {ok} 个，失败 {failed} 个', { ok: okCount, failed: failCount });
+  renderConvertRunState();
+  renderDownloadNav();
+  renderTasks();
+  if (failCount) toast(tr('处理完成：成功 {ok} 个，失败 {failed} 个', { ok: okCount, failed: failCount }), 'err');
+  else toast(tr('处理完成：成功 {ok} 个', { ok: okCount }), 'ok');
 }
 
 // ==================== Login ====================
@@ -2331,9 +2931,9 @@ function namingInput(platform) { return $(platform === 'qq' ? 'setQqNaming' : 's
 function namingPreviewEl(platform) { return $(platform === 'qq' ? 'setQqNamingPreview' : 'setNeNamingPreview'); }
 function renderNamingSample(tpl) {
   const tplStr = (tpl || '').trim() || NAMING_DEFAULT;
-  const title = tr('晴天'), artist = tr('周杰伦');
-  return tplStr.replaceAll('{title}', title).replaceAll('{artist}', artist)
-    .replaceAll('%title%', title).replaceAll('%artist%', artist);
+  const title = tr('晴天'), artist = tr('周杰伦'), album = tr('叶惠美');
+  return tplStr.replaceAll('{title}', title).replaceAll('{artist}', artist).replaceAll('{album}', album)
+    .replaceAll('%title%', title).replaceAll('%artist%', artist).replaceAll('%album%', album);
 }
 function updateNamingPreview(platform) {
   const input = namingInput(platform); if (!input) return;
@@ -2434,7 +3034,7 @@ function renderSettings() {
   set('setLyricsEmbed', s.lyrics_embed === true);
   set('setLyricsTranslation', ['classic', 'standard', 'none'].includes(s.lyrics_translation) ? s.lyrics_translation : 'none');
   set('setTheme', ['system', 'dark', 'light'].includes(s.theme) ? s.theme : 'system');
-  set('setDevicePreset', ['default', 'mp3', 'pen'].includes(s.device_preset) ? s.device_preset : 'default');
+  set('setDevicePreset', ['default', 'mp3', 'pen', 'bbk'].includes(s.device_preset) ? s.device_preset : 'default');
   set('setNeDir', s.netease_dir || (state.defaultDirs && state.defaultDirs.ne) || '');
   set('setNeNaming', s.netease_naming || NAMING_DEFAULT);
   set('setQqDir', s.qq_dir || (state.defaultDirs && state.defaultDirs.qq) || '');
@@ -2444,6 +3044,17 @@ function renderSettings() {
   set('setSpectrumEnabled', s.spectrum_enabled === false ? 'off' : 'on');
   set('setAutoNumber', s.auto_number ? 'on' : 'off');
   set('setProgressiveCover', s.progressive_cover !== false);
+  set('setDeleteFileWithRecord', s.delete_file_on_record_remove !== false);
+  set('setConvertFormat', ['mp3', 'flac', 'm4a', 'ogg', 'wav'].includes(s.convert_format) ? s.convert_format : 'mp3');
+  set('setConvertSampleRate', ['source', '32000', '44100', '48000', '96000', '192000'].includes(s.convert_sample_rate) ? s.convert_sample_rate : 'source');
+  set('setConvertBitrate', ['source', '128', '160', '192', '256', '320'].includes(s.convert_bitrate) ? s.convert_bitrate : 'source');
+  set('setConvertChannels', ['original', 'stereo', 'mono'].includes(s.convert_channels) ? s.convert_channels : 'original');
+  set('setConvertKeepMetadata', s.convert_keep_metadata !== false);
+  set('setConvertKeepCover', s.convert_keep_cover !== false);
+  set('setConvertKeepLyrics', s.convert_keep_lyrics !== false);
+  set('setConvertOutputDir', s.convert_output_dir || '');
+  set('setRepairQuality', hasOpt('setRepairQuality', s.repair_quality) ? s.repair_quality : 'default');
+  if (typeof syncConvertQuickSettings === 'function') syncConvertQuickSettings();
   const dirs = state.defaultDirs || {};
   const neDir = $('setNeDir'), qqDir = $('setQqDir');
   const musicDefault = tr('默认：系统 Music 文件夹');
@@ -2469,6 +3080,16 @@ function applyDevicePreset(preset) {
     s.cover_limit = 300;
     setChk('setLyricsSidecar', true);
     setVal('setLyricsTranslation', 'standard');
+    setChk('setLyricsEmbed', false);
+  } else if (preset === 'bbk') {
+    setVal('setNeQuality', 'exhigh');
+    setVal('setQqQuality', 'M800');
+    setVal('setChannels', 'stereo');
+    setChk('setMetadataWrite', false);
+    setChk('setHqCover', false);
+    s.cover_limit = 0;
+    setChk('setLyricsSidecar', false);
+    setVal('setLyricsTranslation', 'none');
     setChk('setLyricsEmbed', false);
   } else if (preset === 'pen') {
     setVal('setNeQuality', 'hires');
@@ -2517,7 +3138,18 @@ function collectSettingsFromDom() {
     lyrics_embed: chk('setLyricsEmbed', cur.lyrics_embed === true),
     lyrics_translation: (() => { const v = val('setLyricsTranslation', cur.lyrics_translation || 'none'); return ['classic', 'standard', 'none'].includes(v) ? v : 'none'; })(),
     theme: (() => { const v = val('setTheme', cur.theme || 'system'); return ['system', 'dark', 'light'].includes(v) ? v : 'system'; })(),
-    device_preset: (() => { const v = val('setDevicePreset', cur.device_preset || 'default'); return ['default', 'mp3', 'pen'].includes(v) ? v : 'default'; })(),
+    device_preset: (() => { const v = val('setDevicePreset', cur.device_preset || 'default'); return ['default', 'mp3', 'pen', 'bbk'].includes(v) ? v : 'default'; })(),
+    delete_file_on_record_remove: chk('setDeleteFileWithRecord', cur.delete_file_on_record_remove !== false),
+    convert_format: (() => { const v = val('setConvertFormat', cur.convert_format || 'mp3'); return ['mp3', 'flac', 'm4a', 'ogg', 'wav'].includes(v) ? v : 'mp3'; })(),
+    convert_sample_rate: (() => { const v = val('setConvertSampleRate', cur.convert_sample_rate || 'source'); return ['source', '32000', '44100', '48000', '96000', '192000'].includes(v) ? v : 'source'; })(),
+    convert_bitrate: (() => { const v = val('setConvertBitrate', cur.convert_bitrate || 'source'); return ['source', '128', '160', '192', '256', '320'].includes(v) ? v : 'source'; })(),
+    convert_channels: (() => { const v = val('setConvertChannels', cur.convert_channels || 'original'); return ['original', 'stereo', 'mono'].includes(v) ? v : 'original'; })(),
+    convert_keep_metadata: chk('setConvertKeepMetadata', cur.convert_keep_metadata !== false),
+    convert_keep_cover: chk('setConvertKeepCover', cur.convert_keep_cover !== false),
+    convert_keep_lyrics: chk('setConvertKeepLyrics', cur.convert_keep_lyrics !== false),
+    convert_output_dir: $('setConvertOutputDir') ? $('setConvertOutputDir').value.trim() : (cur.convert_output_dir || ''),
+    repair_upgrade_audio: false,
+    repair_quality: (() => { const v = val('setRepairQuality', cur.repair_quality || 'default'); return ['default','standard','exhigh','lossless','hires','jyeffect','sky','jymaster','dolby'].includes(v) ? v : 'default'; })(),
     netease_dir: ($('setNeDir') ? $('setNeDir').value.trim() : (cur.netease_dir || '')),
     qq_dir: ($('setQqDir') ? $('setQqDir').value.trim() : (cur.qq_dir || '')),
     netease_naming: ($('setNeNaming') ? $('setNeNaming').value.trim() : '') || cur.netease_naming || NAMING_DEFAULT,
@@ -2553,6 +3185,7 @@ async function autoSaveSettings(immediate = false) {
     syncSettingsDependencies();
     if (state.coverFlow && state.coverFlow.open) syncCoverFlowLyric(true);
     applySpectrumSetting();
+    if (typeof syncConvertQuickSettings === 'function') syncConvertQuickSettings();
     setSettingsStatus(tr('已自动保存'), 'ok');
     clearTimeout(autoSaveSettings._hide);
     autoSaveSettings._hide = setTimeout(() => { if (seq === settingsSaveSeq) setSettingsStatus('', 'ok'); }, 2200);
@@ -2755,10 +3388,31 @@ async function pushSmtc(force = false) {
   try { await invoke('smtc_update', payload); } catch (_) {}
 }
 
+const PLAY_QUALITY_KEY = 'musichub.playQuality.v1';
+function loadPlayQualityPrefs() {
+  try {
+    const o = JSON.parse(localStorage.getItem(PLAY_QUALITY_KEY) || '{}') || {};
+    state.playQuality = { ne: typeof o.ne === 'string' ? o.ne : '', qq: typeof o.qq === 'string' ? o.qq : '' };
+  } catch (_) { state.playQuality = { ne: '', qq: '' }; }
+}
+function savePlayQualityPrefs() {
+  try { localStorage.setItem(PLAY_QUALITY_KEY, JSON.stringify(state.playQuality || {})); } catch (_) {}
+}
+function onPlayQualityChange(value) {
+  const src = ($('playerQuality') && $('playerQuality').dataset.source === 'qq') ? 'qq' : 'ne';
+  if (!state.playQuality) state.playQuality = { ne: '', qq: '' };
+  state.playQuality[src] = value;
+  savePlayQualityPrefs();
+  setQualitySelects(value);
+  playCurrent(true);
+}
 function fillPlayerQuality(source, prefer) {
-  const list = source === 'qq' ? QQ_QUALITIES : NE_QUALITIES;
-  const def = prefer || (source === 'qq' ? (state.settings && state.settings.qq_quality) : (state.settings && state.settings.netease_quality)) || list[0][0];
-  const val = list.some(([v]) => v === def) ? def : list[0][0];
+  const platform = source === 'qq' ? 'qq' : 'ne';
+  const list = platform === 'qq' ? QQ_QUALITIES : NE_QUALITIES;
+  const settingPref = platform === 'qq' ? (state.settings && state.settings.qq_quality) : (state.settings && state.settings.netease_quality);
+  const savedPref = state.playQuality ? state.playQuality[platform] : '';
+  const def = [prefer, savedPref, settingPref, list[0][0]].find(v => v && list.some(([k]) => k === v)) || list[0][0];
+  const val = def;
   // Playback quality selectors show only the quality name (e.g. 无损 / 臻品音质),
   // without bit depth, sample rate or container details.
   const shortQuality = (label) => String(label).replace(/\s+\d+bit\s+.*$/i, '').trim();
@@ -3058,12 +3712,12 @@ let cfMouseTimer = 0;
 function clearCoverFlowMouseTimer() {
   if (cfMouseTimer) { clearTimeout(cfMouseTimer); cfMouseTimer = 0; }
 }
-// Show the top-right download button while the mouse is active in Cover Flow
-// and hide it again after a short idle period.  Touch pointers are ignored.
+// Show Cover Flow controls (top bar, prev/next arrows, download) while the
+// mouse or a touch swipe is active; hide them again after a short idle period.
 function onCoverFlowMouseActivity(e) {
   const cf = state.coverFlow;
   if (!cf || !cf.open) return;
-  if (e && e.pointerType && e.pointerType !== 'mouse') return;
+  if (e && e.pointerType && !['mouse', 'touch', 'pen'].includes(e.pointerType)) return;
   const flow = $('coverFlow');
   if (!flow) return;
   flow.classList.add('cf-mouse-active');
@@ -3570,6 +4224,7 @@ function openCoverFlow() {
   if (pv) pv.classList.add('cover-flow-open');
   const flow = $('coverFlow');
   if (flow) flow.classList.remove('hidden', 'cf-dragging', 'cf-paused', 'cf-mouse-active');
+  updateFullscreenIcons(state.fullscreen);
   clearCoverFlowMouseTimer();
   clearCoverFlowTrack();
   applyCoverFlowGlow(DEFAULT_THEME);
@@ -3857,6 +4512,7 @@ function openPlayerView() {
   document.documentElement.classList.add('play-open');
   $('playQueuePanel').classList.add('hidden');
   state.player.queueOpen = false;
+  updateFullscreenIcons(state.fullscreen);
   warmSpectrumAudio();
   fitPlayCoverFrame(playCoverNatural.w, playCoverNatural.h);
   syncPlayView(true);
@@ -4909,6 +5565,38 @@ function prevSong() {
 function playerDownload() { const s = state.player.current; if (!s) { toast(tr('当前没有播放歌曲'), 'err'); return; } if (s.source === 'qq') { state.qqSongs.set(s.mid, s); qqDownloadSong(s.mid); } else { cacheSong(s); downloadSong(s.id); } }
 
 // ==================== Init ====================
+// ==================== GitHub profile (settings footer) ====================
+const GITHUB_PROFILE_KEY = 'musichub.githubProfile.v1';
+let githubRetryTimer = 0;
+let githubRetryDelay = 3000;
+function renderGithubProfile(p) {
+  if (!p) return;
+  const img = $('githubAvatar'), name = $('githubName'), login = $('githubLogin');
+  if (img && p.avatar_data) img.src = p.avatar_data;
+  if (name) name.textContent = p.name || p.login || 'expiredwolf';
+  if (login) login.textContent = '@' + (p.login || 'expiredwolf');
+}
+function loadCachedGithubProfile() {
+  try {
+    const p = JSON.parse(localStorage.getItem(GITHUB_PROFILE_KEY) || 'null');
+    if (p && p.avatar_data) renderGithubProfile(p);
+  } catch (_) {}
+}
+async function refreshGithubProfileOnce() {
+  if (githubRetryTimer) { clearTimeout(githubRetryTimer); githubRetryTimer = 0; }
+  try {
+    const p = await invoke('github_profile');
+    if (!p || !p.avatar_data) throw new Error('empty');
+    try { localStorage.setItem(GITHUB_PROFILE_KEY, JSON.stringify(p)); } catch (_) {}
+    renderGithubProfile(p);
+    githubRetryDelay = 3000;
+  } catch (_) {
+    const delay = githubRetryDelay;
+    githubRetryDelay = Math.min(30000, Math.round(githubRetryDelay * 1.7));
+    githubRetryTimer = setTimeout(() => { githubRetryTimer = 0; refreshGithubProfileOnce(); }, delay);
+  }
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
   // Load persisted settings first so the saved display language applies before
   // any dynamic view is rendered.
@@ -4973,16 +5661,24 @@ window.addEventListener('DOMContentLoaded', async () => {
   // on a touch tap (and keep them hidden until hover with a mouse).
   document.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, { capture: true, passive: true });
   // Settings auto-save (no explicit save button anymore).
-  ['setNeQuality', 'setQqQuality', 'setChannels', 'setMetadataWrite', 'setHqCover', 'setLyricsSidecar', 'setLyricsEmbed', 'setLyricsTranslation', 'setTheme', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber', 'setProgressiveCover'].forEach(id => {
+  ['setNeQuality', 'setQqQuality', 'setChannels', 'setMetadataWrite', 'setRepairMetaWrite', 'setHqCover', 'setRepairHqCover', 'setLyricsSidecar', 'setRepairLyricsSidecar', 'setLyricsEmbed', 'setRepairLyricsEmbed', 'setLyricsTranslation', 'setRepairLyricsTranslation', 'setTheme', 'setCoverflowLyrics', 'setSpectrumEnabled', 'setAutoNumber', 'setProgressiveCover', 'setDeleteFileWithRecord', 'setConvertFormat', 'setConvertSampleRate', 'setConvertBitrate', 'setConvertChannels', 'setConvertKeepMetadata', 'setConvertKeepCover', 'setConvertKeepLyrics', 'setRepairQuality'].forEach(id => {
     const el = $(id);
     if (!el) return;
     el.addEventListener('change', () => {
-      if (id === 'setMetadataWrite') syncSettingsDependencies();
+      if (MIRROR_CONTROL_MAP[id]) { handleMirrorControlChange(id); return; }
       if (id === 'setProgressiveCover') {
         autoSaveSettings(true).then(() => refreshCoverLoadingForSetting());
         return;
       }
       autoSaveSettings(true);
+    });
+  });
+  ['cvFormat', 'cvSampleRate', 'cvBitrate', 'cvChannels', 'cvKeepMetadata', 'cvKeepCover', 'cvKeepLyrics', 'cvLyricsTranslation', 'cvRepairQuality', 'cvMetaWrite', 'cvHqCover', 'cvLyricsSidecar', 'cvLyricsEmbed'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+      if (id === 'cvMetaWrite') convertQuickMetaDeps();
+      commitQuickSettings();
     });
   });
   const presetEl = $('setDevicePreset');
@@ -4994,7 +5690,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   // Hold task list re-rendering while a pointer is pressed so tap/click on a
   // task action button is never lost to a progress re-render.
-  ['downloadActiveList', 'downloadDoneList'].forEach(id => {
+  ['downloadActiveList', 'completedTaskList'].forEach(id => {
     const el = $(id);
     if (!el) return;
     el.addEventListener('pointerdown', () => { state.taskHoldRender = true; });
@@ -5079,7 +5775,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   const a = audioEl();
   a.crossOrigin = 'anonymous';
   const pvEl = $('playView');
-  if (pvEl) ['pointermove', 'pointerdown', 'wheel', 'touchmove'].forEach(type => pvEl.addEventListener(type, onPlayerPointerActivity, { passive: true }));
+  if (pvEl) ['pointermove', 'pointerdown', 'wheel', 'touchstart', 'touchmove'].forEach(type => pvEl.addEventListener(type, onPlayerPointerActivity, { passive: true }));
   const resumeSpectrumOnGesture = () => {
     const sp = spectrumState;
     if (!sp.ctx) return;
@@ -5151,8 +5847,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('beforeunload', () => savePlaybackSession(true));
   window.addEventListener('pagehide', () => savePlaybackSession(true));
   document.addEventListener('visibilitychange', () => { if (document.hidden) savePlaybackSession(true); });
-  $('playerQuality').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
-  $('playQualitySelect').addEventListener('change', (e) => { setQualitySelects(e.target.value); playCurrent(true); });
+  $('playerQuality').addEventListener('change', (e) => { onPlayQualityChange(e.target.value); });
+  $('playQualitySelect').addEventListener('change', (e) => { onPlayQualityChange(e.target.value); });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'F11' || e.code === 'F11') {
       e.preventDefault();
@@ -5180,7 +5876,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     // Mouse movement reveals the top-right download button; it hides again after idle.
     cfFlow.addEventListener('pointermove', onCoverFlowMouseActivity, { passive: true });
     cfFlow.addEventListener('pointerdown', onCoverFlowMouseActivity, { passive: true });
-    cfFlow.addEventListener('pointerleave', () => {
+    cfFlow.addEventListener('pointerleave', (e) => {
+      if (e && e.pointerType && e.pointerType !== 'mouse') return;
       const cf = state.coverFlow;
       if (cf && cf.open) { clearCoverFlowMouseTimer(); cfFlow.classList.remove('cf-mouse-active'); }
     });
@@ -5256,8 +5953,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   } catch (_) {}
   loadDownloadHistory();
+  loadConvertHistory();
+  loadCachedGithubProfile();
   renderTasks();
   renderDownloadNav();
+  refreshGithubProfileOnce();
+  loadPlayQualityPrefs();
   if (state.settings) fillPlayerQuality(state.player.current ? songSource(state.player.current) : 'ne');
   await refreshSession();
   await qqRefresh();
