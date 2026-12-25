@@ -1712,3 +1712,16 @@ html[data-theme="light"] .convert-result-row.err { color: #a83248; border-color:
 .task-card.done .task-type-badge.repair { color: var(--accent-2); border-color: rgba(94, 224, 192, .35); }
 .task-card.done .task-type-badge.download { color: var(--muted); }
 html[data-theme="light"] .task-tab-count { background: rgba(20, 24, 40, .08); }
+
+/* ==================== v1.0.50: settings tabs, transparent GitHub PNG avatar, search status ==================== */
+.settings-tabs { margin-bottom: 16px; flex-wrap: wrap; }
+.settings-tab { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.settings-tab morph-icon { display: inline-flex; flex: 0 0 auto; }
+.settings-pane { min-width: 0; }
+.search-panel #searchStatus:empty { display: none; }
+.github-avatar {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  object-fit: contain;
+}

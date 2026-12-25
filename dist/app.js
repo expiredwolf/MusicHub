@@ -46,6 +46,7 @@ const state = {
   loginTimer: null,
   downloadQueue: [],
   taskTab: 'download',
+  settingsTab: 'download',
   fullscreen: false,
   viewScroll: {},
   convert: { files: [], mode: 'convert', results: [], history: [], busy: false, remaining: 0, nextId: 1 },
@@ -233,7 +234,7 @@ async function loadAppVersion() {
   try { v = await invoke('app_version'); } catch (_) {
     try { if (window.__TAURI__ && window.__TAURI__.app && window.__TAURI__.app.getVersion) v = await window.__TAURI__.app.getVersion(); } catch (_) {}
   }
-  const display = formatAppVersion(v || '1.0.49');
+  const display = formatAppVersion(v || '1.0.50');
   state.version = display;
   const verEl = $('appVersion');
   if (verEl) verEl.textContent = `${display} · ${tr('重要信息使用 Windows DPAPI 加密存储')}`;
@@ -288,7 +289,7 @@ function refreshSearchTexts() {
   if (detail) { renderSearchDetail(); return; }
   const data = state.searchResultsData;
   if (!data || !data.items || !data.items.length) {
-    if (status) status.textContent = tr('下载音质、元数据、歌词及保存目录请在「设置」中配置');
+    if (status) status.textContent = '';
     out.classList.remove('hidden');
     out.className = 'song-list empty-state';
     out.textContent = data && data.error ? data.error : tr('输入关键词或粘贴歌曲链接开始搜索');
@@ -1510,7 +1511,7 @@ function resetSearchResults() {
   out.className = 'song-list empty-state';
   out.textContent = tr('输入关键词或粘贴歌曲链接开始搜索');
   const status = $('searchStatus');
-  if (status) status.textContent = tr('下载音质、元数据、歌词及保存目录请在「设置」中配置');
+  if (status) status.textContent = '';
 }
 function renderSearchCardSkeleton(el, n = 6) {
   if (!el) return;
@@ -1877,8 +1878,9 @@ function renderDownloadNav() {
   const rCount = cBusy === 'repair' ? Math.max(1, Number(state.convert.remaining) || 0) : 0;
   const total = dCount + cCount + rCount;
   const kinds = (dCount > 0 ? 1 : 0) + (cCount > 0 ? 1 : 0) + (rCount > 0 ? 1 : 0);
-  nav.classList.toggle('is-downloading', dCount > 0);
-  nav.classList.toggle('is-converting', (cCount + rCount) > 0);
+  nav.classList.remove('is-downloading');
+  nav.classList.toggle('is-converting', total > 0);
+  if (icon) { icon.dataset.icon = 'save'; setMorphIcon(icon, 'save', false); }
   if (total > 0) {
     if (kinds === 1) text.textContent = tr('剩余 {n} 首', { n: dCount || cCount || rCount });
     else text.textContent = tr('剩余 {d}/{c}/{r}', { d: dCount, c: cCount, r: rCount });
@@ -1887,14 +1889,9 @@ function renderDownloadNav() {
     if (cCount) parts.push(tr('转码 {n} 项', { n: cCount }));
     if (rCount) parts.push(tr('补全 {n} 项', { n: rCount }));
     nav.title = parts.join(' · ');
-    if (icon) {
-      if (cCount + rCount > 0) { icon.dataset.icon = 'save'; setMorphIcon(icon, 'save', false); }
-      else { icon.dataset.icon = 'loader-circle'; setMorphIcon(icon, 'loader-circle', false); }
-    }
   } else {
     text.textContent = tr('任务');
     nav.title = tr('任务');
-    if (icon) { icon.dataset.icon = 'save'; setMorphIcon(icon, 'save', false); }
   }
 }
 function runningTaskCount() { return state.tasks.filter(t => t.status === 'running').length; }
@@ -2083,12 +2080,12 @@ async function clearActiveTasks() {
 }
 async function clearCompletedTasks() {
   const done = state.tasks.filter(t => t.status === 'done');
-  const hist = state.convert.history || [];
+  const hist = (state.convert.history || []).slice();
   if (!done.length && !hist.length) return;
   const delFile = !(state.settings && state.settings.delete_file_on_record_remove === false);
-  const hasDownloadFiles = done.some(t => !!t.path);
-  if (done.length && delFile && hasDownloadFiles) {
-    const ok = await askConfirm(tr('将清空 {n} 条已完成任务记录，其中已下载歌曲会同时删除对应歌曲文件，确定继续吗？', { n: done.length + hist.length }), tr('清空已完成'));
+  const anyPaths = done.some(t => !!t.path) || hist.some(h => !!h.path);
+  if (delFile && anyPaths) {
+    const ok = await askConfirm(tr('将清空 {n} 条已完成任务记录，并同时删除对应音频文件（不会删除歌词文件），确定继续吗？', { n: done.length + hist.length }), tr('清空已完成'));
     if (!ok) return;
   }
   let removed = 0, failed = 0;
@@ -2100,22 +2097,34 @@ async function clearCompletedTasks() {
     dropTask(t);
     removed++;
   }
-  if (hist.length) {
-    const n = hist.length;
-    state.convert.history = [];
-    persistConvertHistory();
-    removed += n;
+  const keepHist = [];
+  for (const h of hist) {
+    if (delFile && h.path) {
+      try { await invoke('delete_download_file', { path: h.path }); }
+      catch (_) { failed++; keepHist.push(h); continue; }
+    }
+    removed++;
   }
+  state.convert.history = keepHist;
+  persistConvertHistory();
   if (state.openTaskActions) state.openTaskActions = '';
   persistDownloadHistory();
   renderTasks();
   if (failed) toast(tr('已清空 {ok} 条，{failed} 条因文件删除失败已保留', { ok: removed, failed }), 'err');
   else toast(tr('已清空已完成任务'));
 }
-function removeConvertHistory(id) {
-  state.convert.history = (state.convert.history || []).filter(h => String(h.id) !== String(id));
+async function removeConvertHistory(id) {
+  const h = (state.convert.history || []).find(x => String(x.id) === String(id));
+  if (!h) return;
+  const delFile = !(state.settings && state.settings.delete_file_on_record_remove === false);
+  if (delFile && h.path) {
+    try { await invoke('delete_download_file', { path: h.path }); }
+    catch (e) { toast(tr('删除歌曲文件失败：{err}', { err: String(e) }), 'err'); return; }
+  }
+  state.convert.history = (state.convert.history || []).filter(x => String(x.id) !== String(id));
   persistConvertHistory();
   renderTasks();
+  toast(delFile && h.path ? tr('已删除记录与歌曲文件：{name}', { name: h.name || '' }) : tr('已从已完成任务移除：{name}', { name: h.name || '' }));
 }
 async function clearCurrentTaskTab() {
   if (state.taskTab === 'done') return clearCompletedTasks();
@@ -2704,6 +2713,7 @@ async function runConvertOrRepair() {
         const res = await invoke('repair_audio_file', { path: entry.path });
         result.status = 'ok';
         result.path = res.path || '';
+        result.lrc = res.lrc || '';
         result.detail = tr('已完成全新下载与信息补全：{path}', { path: res.path || '' })
           + (res.lrc ? tr(' · 歌词文件：{path}', { path: res.lrc }) : '')
           + (res.warning ? ` · ${res.warning}` : '');
@@ -2712,7 +2722,7 @@ async function runConvertOrRepair() {
       okCount++;
       const hist = {
         id: `${Date.now()}-${mode}-${entry.id}-${Math.random().toString(36).slice(2, 6)}`,
-        type: mode, name: entry.name, path: result.path || '', detail: result.detail, completedAt: Date.now(),
+        type: mode, name: entry.name, path: result.path || '', lrc: result.lrc || '', detail: result.detail, completedAt: Date.now(),
       };
       state.convert.history.unshift(hist);
       persistConvertHistory();
@@ -3020,6 +3030,17 @@ function syncSettingsDependencies() {
     sw.title = on ? '' : tr('元数据写入未开启');
   }
 }
+function applySettingsTab() {
+  const tab = ['download', 'tools', 'playback'].includes(state.settingsTab) ? state.settingsTab : 'download';
+  document.querySelectorAll('#settingsTabs .settings-tab').forEach(b => b.classList.toggle('active', b.dataset.settingsTab === tab));
+  document.querySelectorAll('#view-settings .settings-pane').forEach(p => p.classList.toggle('hidden', p.dataset.settingsPane !== tab));
+}
+function switchSettingsTab(tab) {
+  state.settingsTab = ['download', 'tools', 'playback'].includes(tab) ? tab : 'download';
+  applySettingsTab();
+  const main = document.querySelector('.main');
+  if (main) main.scrollTop = 0;
+}
 function renderSettings() {
   const raw = state.settings || {};
   const s = Object.assign({}, raw);
@@ -3063,6 +3084,7 @@ function renderSettings() {
   syncSettingsDependencies();
   updateNamingPreview('ne');
   updateNamingPreview('qq');
+  applySettingsTab();
 }
 
 // One-click presets: only adjust download-related settings, never lock or touch
@@ -5566,7 +5588,7 @@ function playerDownload() { const s = state.player.current; if (!s) { toast(tr('
 
 // ==================== Init ====================
 // ==================== GitHub profile (settings footer) ====================
-const GITHUB_PROFILE_KEY = 'musichub.githubProfile.v1';
+const GITHUB_PROFILE_KEY = 'musichub.githubProfile.v2';
 let githubRetryTimer = 0;
 let githubRetryDelay = 3000;
 function renderGithubProfile(p) {

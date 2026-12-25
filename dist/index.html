@@ -96,7 +96,7 @@
           <button class="btn btn-primary" onclick="doSearch()" data-i18n="搜索">搜索</button>
           <button class="btn btn-ghost" onclick="parseLink()" data-i18n="解析链接">解析链接</button>
         </div>
-        <div class="muted small" id="searchStatus" data-i18n="下载音质、元数据、歌词及保存目录请在「设置」中配置">下载音质、元数据、歌词及保存目录请在「设置」中配置</div>
+        <div class="muted small" id="searchStatus"></div>
       </div>
       <div class="tabs platform-tabs search-tabs-after hidden" id="searchPlatformTabs">
         <button class="tab active" data-platform="ne" data-i18n="网易云音乐">网易云音乐</button>
@@ -163,8 +163,12 @@
     <section class="view" id="view-settings">
       <div class="settings-autosave-row"><span class="muted small" data-i18n="所有更改都会自动保存">所有更改都会自动保存</span></div>
       <div class="settings-tree">
-        <h2 class="settings-l1" data-i18n="下载">下载</h2>
-        <div class="settings-l1-body">
+        <div class="tabs settings-tabs" id="settingsTabs" role="tablist">
+          <button class="tab settings-tab active" data-settings-tab="download" onclick="switchSettingsTab('download')"><morph-icon data-icon="download" data-size="15" data-stroke="2"></morph-icon><span data-i18n="下载">下载</span></button>
+          <button class="tab settings-tab" data-settings-tab="tools" onclick="switchSettingsTab('tools')"><morph-icon data-icon="wrench" data-size="15" data-stroke="2"></morph-icon><span data-i18n="转换与修复">转换与修复</span></button>
+          <button class="tab settings-tab" data-settings-tab="playback" onclick="switchSettingsTab('playback')"><morph-icon data-icon="settings" data-size="15" data-stroke="2"></morph-icon><span data-i18n="播放与个性化">播放与个性化</span></button>
+        </div>
+        <div class="settings-pane" data-settings-pane="download">
           <section class="settings-group">
             <h3 class="settings-l2" data-i18n="音频">音频</h3>
             <div class="settings-group-body">
@@ -296,9 +300,9 @@
               <div class="settings-row settings-row-top">
                 <div class="settings-row-text">
                   <div class="settings-row-title-line">
-                    <label class="settings-row-label" for="setDeleteFileWithRecord" data-i18n="删除已下载记录同时删除歌曲文件">删除已下载记录同时删除歌曲文件</label>
+                    <label class="settings-row-label" for="setDeleteFileWithRecord" data-i18n="同步删除文件">同步删除文件</label>
                   </div>
-                  <div class="settings-row-desc" data-i18n="开启后，移出已下载记录或清空已下载列表时会同时删除对应的音频文件（默认开启）">开启后，移出已下载记录或清空已下载列表时会同时删除对应的音频文件（默认开启）</div>
+                  <div class="settings-row-desc" data-i18n="删除已完成的任务记录（下载 / 转码 / 补全）时，同时删除对应的音频文件；歌词文件（.lrc）不会被删除（默认开启）">删除已完成的任务记录（下载 / 转码 / 补全）时，同时删除对应的音频文件；歌词文件（.lrc）不会被删除（默认开启）</div>
                 </div>
                 <label class="switch"><input type="checkbox" id="setDeleteFileWithRecord"><span class="switch-slider"></span></label>
               </div>
@@ -345,81 +349,7 @@
             </div>
           </section>
         </div>
-
-        <h2 class="settings-l1" data-i18n="播放与个性化">播放与个性化</h2>
-        <div class="settings-l1-body">
-          <section class="settings-group">
-            <div class="settings-row settings-row-top">
-              <div class="settings-row-text">
-                <div class="settings-row-title-line">
-                  <label class="settings-row-label" for="setTheme" data-i18n="主题色">主题色</label>
-                  <span class="info-tip" tabindex="0"><morph-icon data-icon="info" data-size="14" data-stroke="2"></morph-icon><span class="info-tip-pop" data-i18n="仅改变 Cover Flow 背景、主界面背景与文字等基础主题；不改变 VIP 标识、歌词高亮、Cover Flow 发光等封面主题色。">仅改变 Cover Flow 背景、主界面背景与文字等基础主题；不改变 VIP 标识、歌词高亮、Cover Flow 发光等封面主题色。</span></span>
-                </div>
-              </div>
-              <select id="setTheme" class="select settings-control">
-                <option value="system" data-i18n="跟随系统">跟随系统</option>
-                <option value="dark" data-i18n="深色">深色</option>
-                <option value="light" data-i18n="浅色">浅色</option>
-              </select>
-            </div>
-          </section>
-          <section class="settings-group">
-            <h3 class="settings-l2" data-i18n="快捷设置">快捷设置</h3>
-            <div class="settings-group-body">
-              <div class="settings-row settings-row-top">
-                <label class="settings-row-label" for="setDevicePreset" data-i18n="设备预设">设备预设</label>
-                <select id="setDevicePreset" class="select settings-control">
-                  <option value="mp3" data-i18n="普通 MP3">普通 MP3</option>
-                  <option value="pen" data-i18n="点读笔">点读笔</option>
-                  <option value="bbk" data-i18n="步步高词典笔">步步高词典笔</option>
-                  <option value="default" data-i18n="默认">默认</option>
-                </select>
-              </div>
-              <div class="settings-row-desc" data-i18n="设备预设只是一键调整下载相关设置到预设值，不会锁定，用户仍可自行调整。预设不改动保存位置以及主题色等无关信息。">设备预设只是一键调整下载相关设置到预设值，不会锁定，用户仍可自行调整。预设不改动保存位置以及主题色等无关信息。</div>
-            </div>
-          </section>
-          <section class="settings-group">
-            <h3 class="settings-l2" data-i18n="界面与显示">界面与显示</h3>
-            <div class="settings-group-body">
-              <div class="settings-row">
-                <label class="settings-row-label" for="setLanguage" data-i18n="显示语言">显示语言</label>
-                <select id="setLanguage" class="select settings-control" onchange="onLanguageChange()">
-                  <option value="auto" data-i18n="跟随系统">跟随系统</option>
-                  <option value="zh">简体中文</option>
-                  <option value="zh-Hant">繁體中文</option>
-                  <option value="en">English</option>
-                </select>
-              </div>
-              <div class="settings-row">
-                <label class="settings-row-label" for="setCoverflowLyrics" data-i18n="Cover Flow 歌词显示">Cover Flow 歌词显示</label>
-                <select id="setCoverflowLyrics" class="select settings-control">
-                  <option value="auto">自动</option>
-                  <option value="on">开启</option>
-                  <option value="off">关闭</option>
-                </select>
-              </div>
-              <div class="settings-row settings-row-top">
-                <div class="settings-row-text">
-                  <div class="settings-row-title-line">
-                    <label class="settings-row-label" for="setProgressiveCover" data-i18n="渐显封面">渐显封面</label>
-                    <span class="info-tip" tabindex="0"><morph-icon data-icon="info" data-size="14" data-stroke="2"></morph-icon><span class="info-tip-pop" data-i18n="先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果">先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果</span></span>
-                  </div>
-                </div>
-                <label class="switch"><input type="checkbox" id="setProgressiveCover"><span class="switch-slider"></span></label>
-              </div>
-              <div class="settings-row">
-                <label class="settings-row-label" for="setSpectrumEnabled" data-i18n="实时频谱显示">实时频谱显示</label>
-                <select id="setSpectrumEnabled" class="select settings-control">
-                  <option value="on">开启</option>
-                  <option value="off">关闭</option>
-                </select>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <h2 class="settings-l1" data-i18n="转换与修复">转换与修复</h2>
-        <div class="settings-l1-body">
+        <div class="settings-pane hidden" data-settings-pane="tools">
           <section class="settings-group">
             <h3 class="settings-l2" data-i18n="转码默认设置">转码默认设置</h3>
             <div class="settings-group-body">
@@ -534,12 +464,83 @@
             </div>
           </section>
         </div>
+        <div class="settings-pane hidden" data-settings-pane="playback">
+          <section class="settings-group">
+            <div class="settings-row settings-row-top">
+              <div class="settings-row-text">
+                <div class="settings-row-title-line">
+                  <label class="settings-row-label" for="setTheme" data-i18n="主题色">主题色</label>
+                  <span class="info-tip" tabindex="0"><morph-icon data-icon="info" data-size="14" data-stroke="2"></morph-icon><span class="info-tip-pop" data-i18n="仅改变 Cover Flow 背景、主界面背景与文字等基础主题；不改变 VIP 标识、歌词高亮、Cover Flow 发光等封面主题色。">仅改变 Cover Flow 背景、主界面背景与文字等基础主题；不改变 VIP 标识、歌词高亮、Cover Flow 发光等封面主题色。</span></span>
+                </div>
+              </div>
+              <select id="setTheme" class="select settings-control">
+                <option value="system" data-i18n="跟随系统">跟随系统</option>
+                <option value="dark" data-i18n="深色">深色</option>
+                <option value="light" data-i18n="浅色">浅色</option>
+              </select>
+            </div>
+          </section>
+
+          <section class="settings-group">
+            <h3 class="settings-l2" data-i18n="界面与显示">界面与显示</h3>
+            <div class="settings-group-body">
+              <div class="settings-row">
+                <label class="settings-row-label" for="setLanguage" data-i18n="显示语言">显示语言</label>
+                <select id="setLanguage" class="select settings-control" onchange="onLanguageChange()">
+                  <option value="auto" data-i18n="跟随系统">跟随系统</option>
+                  <option value="zh">简体中文</option>
+                  <option value="zh-Hant">繁體中文</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setCoverflowLyrics" data-i18n="Cover Flow 歌词显示">Cover Flow 歌词显示</label>
+                <select id="setCoverflowLyrics" class="select settings-control">
+                  <option value="auto">自动</option>
+                  <option value="on">开启</option>
+                  <option value="off">关闭</option>
+                </select>
+              </div>
+              <div class="settings-row settings-row-top">
+                <div class="settings-row-text">
+                  <div class="settings-row-title-line">
+                    <label class="settings-row-label" for="setProgressiveCover" data-i18n="渐显封面">渐显封面</label>
+                    <span class="info-tip" tabindex="0"><morph-icon data-icon="info" data-size="14" data-stroke="2"></morph-icon><span class="info-tip-pop" data-i18n="先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果">先加载低分辨率封面，确保有图片显示，再逐渐加载高分辨率封面，来达到正常效果</span></span>
+                  </div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setProgressiveCover"><span class="switch-slider"></span></label>
+              </div>
+              <div class="settings-row">
+                <label class="settings-row-label" for="setSpectrumEnabled" data-i18n="实时频谱显示">实时频谱显示</label>
+                <select id="setSpectrumEnabled" class="select settings-control">
+                  <option value="on">开启</option>
+                  <option value="off">关闭</option>
+                </select>
+              </div>
+            </div>
+          </section>
+          <section class="settings-group">
+            <h3 class="settings-l2" data-i18n="快捷设置">快捷设置</h3>
+            <div class="settings-group-body">
+              <div class="settings-row settings-row-top">
+                <label class="settings-row-label" for="setDevicePreset" data-i18n="设备预设">设备预设</label>
+                <select id="setDevicePreset" class="select settings-control">
+                  <option value="mp3" data-i18n="普通 MP3">普通 MP3</option>
+                  <option value="pen" data-i18n="点读笔">点读笔</option>
+                  <option value="bbk" data-i18n="步步高词典笔">步步高词典笔</option>
+                  <option value="default" data-i18n="默认">默认</option>
+                </select>
+              </div>
+              <div class="settings-row-desc" data-i18n="设备预设只是一键调整下载相关设置到预设值，不会锁定，用户仍可自行调整。预设不改动保存位置以及主题色等无关信息。">设备预设只是一键调整下载相关设置到预设值，不会锁定，用户仍可自行调整。预设不改动保存位置以及主题色等无关信息。</div>
+            </div>
+          </section>
+        </div>
       </div>
       <div class="panel settings-note">
         <div class="song-meta" id="settingsNote"></div>
       </div>
       <div class="panel settings-note" style="margin-top:16px">
-        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.49</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
+        <div class="song-meta"><b>MusicHub</b> <span id="aboutVersion">v1.0.50</span> · <span data-i18n="64 位 Windows 8.1 / 10 / 11">64 位 Windows 8.1 / 10 / 11</span> · <span data-i18n="网易云音乐 &amp; QQ 音乐">网易云音乐 &amp; QQ 音乐</span></div>
       </div>
       <div class="panel settings-note settings-github" id="settingsGithub" style="margin-top:16px">
         <img id="githubAvatar" class="github-avatar" alt="GitHub" referrerpolicy="no-referrer">

@@ -1542,26 +1542,56 @@ async fn github_profile(state: State<'_, AppState>) -> Result<Value, String> {
     let login = data["login"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("expiredwolf").to_string();
     let name = data["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(&login).to_string();
     let avatar_url = data["avatar_url"].as_str().unwrap_or("").to_string();
-    if avatar_url.trim().is_empty() { return Err("GitHub 头像地址为空".into()); }
-    let img = state.client.get(&avatar_url)
-        .header("User-Agent", "MusicHub")
-        .send().await.map_err(|e| format!("GitHub 头像下载失败: {e}"))?;
-    if !img.status().is_success() {
-        return Err(format!("GitHub 头像下载失败: HTTP {}", img.status()));
+    // Prefer a 160px PNG from GitHub (it preserves the transparent circle),
+    // then fall back to the API avatar_url if needed.
+    let mut candidates: Vec<String> = vec![format!("https://github.com/{login}.png?size=160")];
+    if !avatar_url.trim().is_empty() {
+        let with_size = if avatar_url.contains('?') { format!("{avatar_url}&size=160") } else { format!("{avatar_url}?size=160") };
+        candidates.push(with_size);
+        candidates.push(avatar_url.clone());
     }
-    let ct = img.headers().get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok()).unwrap_or("image/png").to_string();
-    let mime = if ct.to_ascii_lowercase().contains("jpeg") || ct.to_ascii_lowercase().contains("jpg") { "image/jpeg" }
-        else if ct.to_ascii_lowercase().contains("webp") { "image/webp" }
-        else { "image/png" };
-    let bytes = img.bytes().await.map_err(|e| format!("GitHub 头像读取失败: {e}"))?;
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 { return Err("GitHub 头像大小无效".into()); }
+    let mut best: Option<(String, Vec<u8>)> = None;
+    let mut last_err = "GitHub 头像下载失败".to_string();
+    for url in candidates {
+        let img = match state.client.get(&url)
+            .header("User-Agent", "MusicHub")
+            .header("Accept", "image/png,image/*;q=0.8")
+            .send().await {
+            Ok(r) => r,
+            Err(e) => { last_err = format!("GitHub 头像下载失败: {e}"); continue; }
+        };
+        if !img.status().is_success() {
+            last_err = format!("GitHub 头像下载失败: HTTP {}", img.status());
+            continue;
+        }
+        let bytes = match img.bytes().await {
+            Ok(b) => b,
+            Err(e) => { last_err = format!("GitHub 头像读取失败: {e}"); continue; }
+        };
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            last_err = "GitHub 头像大小无效".into();
+            continue;
+        }
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+            else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" }
+            else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { "image/webp" }
+            else { last_err = "GitHub 头像不是有效图片".into(); continue; };
+        if mime == "image/png" {
+            best = Some((mime.to_string(), bytes.to_vec()));
+            break;
+        }
+        if best.is_none() {
+            best = Some((mime.to_string(), bytes.to_vec()));
+        }
+    }
+    let (mime, bytes) = best.ok_or(last_err)?;
     let avatar_data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
     Ok(json!({
         "login": login,
         "name": name,
         "avatar_url": avatar_url,
         "avatar_data": avatar_data,
+        "avatar_is_png": mime == "image/png",
     }))
 }
 
@@ -1570,6 +1600,10 @@ fn delete_download_file(path: String) -> Result<Value, String> {
     let raw = path.trim();
     if raw.is_empty() { return Err("文件路径为空".into()); }
     let p = PathBuf::from(raw);
+    // Lyrics / sidecar files must never be removed when cleaning task records.
+    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("lrc")).unwrap_or(false) {
+        return Err("不会删除歌词文件".into());
+    }
     if !p.exists() { return Ok(json!({"deleted": false, "missing": true})); }
     if !p.is_file() { return Err("目标不是文件".into()); }
     std::fs::remove_file(&p).map_err(|e| format!("删除歌曲文件失败: {e}"))?;
